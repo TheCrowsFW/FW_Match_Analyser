@@ -1,84 +1,44 @@
-# FinalWhistle Match Analyser
+# FinalWhistle Match Analyser — Hardened
 
-A Chrome extension that scrapes match reports from [FinalWhistle](https://www.finalwhistle.org)
-(a browser-based football management game) and turns them into an interactive,
-readable breakdown of what actually happened in a match.
+A hardened build of [BillyMcSkintos/FW_Match_Analyser](https://github.com/BillyMcSkintos/FW_Match_Analyser) (MIT). One-time snapshot, version `0.6.0-local` — shared so the refinements can be inspected and reused. Not a maintained fork.
 
-FinalWhistle reports each match two ways — a plain-English narrative and a
-separate telemetry stream of quality scores — and neither is easy to read on
-its own. This extension merges both into a single per-opportunity model (pass
-→ duel → shot, with counter-attacks, set pieces, and GK saves/rebounds handled
-explicitly) and renders it as a pitch diagram, a clickable timeline, and a few
-statistics views.
+Same feature set as upstream 0.2.6 — opportunity list with the 0–90′ match timeline, pitch chain visualization with click-to-pin and paired starting/counter paths, Statistics, Phases, Squad, and color-coded Narrative/Telemetry — plus local JPG export (full 1920×1080 workspace, whole-match overview, or compact pinned possession) with no extra permission.
 
-## Features
+## What "hardened" means
 
-- **Opportunities** — every attacking sequence as a clickable list, with a pitch
-  diagram tracing the actual pass/duel/shot chain (click a row to pin it).
-- **Match timeline** — a 0–90′ strip above the list with one marker per
-  opportunity; goals are unmistakable, clicking a marker jumps to it wherever
-  you are in the app.
-- **Statistics** — shot/pass type breakdowns, long-ball summary, delivery to
-  forwards, and an offense-vs-defense scatter.
-- **Phases** — opportunities/shots/goals/possession share across four match
-  windows (0–30′, 30–45′, 45–70′, 70–90′).
-- **Squad** — tiredness reports, substitutions, position changes, and
-  mentality/style orders, split by team.
-- **Narrative / Telemetry** — the raw scraped text, color-coded by quality
-  tier and team, with the same timeline linking into it.
+The trust model is deliberately stricter than upstream:
 
-<img width="623" height="959" alt="image" src="https://github.com/user-attachments/assets/ab3e6928-83d1-46c9-8617-27439b92fab0" />
+| Surface | Upstream 0.2.6 | This build |
+|---|---|---|
+| Permissions | `activeTab`, `scripting`, `storage`, `tabs` + `https://*.finalwhistle.org/*` host access | `activeTab`, `scripting`, `storage` only — no host permissions, no `tabs` |
+| Which tab is read | Most recently accessed FinalWhistle tab | Only the exact tab whose toolbar icon you clicked, bound by nonce + URL |
+| Page interaction | Synthesizes fast-forward/Telemetry clicks | Fully read-only — never clicks, focuses, or mutates the page |
+| Scrape data | Persistent `chrome.storage.local` | `chrome.storage.session` only, per-viewer, 30-minute TTL, cleared on viewer close |
+| Network | Not restricted by CSP | CSP `connect-src 'none'` — outbound connections denied |
+| Inputs | Unbounded | Character/line/token/opportunity/phase budgets; malformed input fails loudly |
+| Registries | Plain `{}` objects keyed by player names | `Map`/null-prototype registries (hostile names like `__proto__` are safe) |
+| Escaping | Escape-then-decorate | Cursor-based colorization; every page-derived token escaped and length-bounded |
+| Messaging | Untyped messages | Versioned schemas validated on both ends; unknown shapes rejected |
+| Keyboard | Mouse only | Rows, tabs, filter pills, and timeline markers are keyboard-operable with ARIA state |
 
+Parser semantics match upstream 0.2.6 (trailing terminal-event merge, shot/penalty-taker identity, keeper `FUMBLED` outcome, injury `LIGHT`/`SEVERE`/`UNKNOWN` with half-time persistence, per-step attacking/defending attribution, stream-match-confidence warnings), reimplemented on top of the bounded parser. Analysis formulas were not otherwise changed.
 
-## Installing
+## Install (unpacked)
 
-This isn't on the Chrome Web Store — load it as an unpacked extension:
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. **Load unpacked** → select this folder.
+3. Open a completed report at `https://www.finalwhistle.org/en/match/{UUID}`, reveal Telemetry/Statistics once, then click the extension icon.
 
-1. Clone or download this repo.
-2. In Chrome, go to `chrome://extensions`, enable **Developer mode**.
-3. Click **Load unpacked** and select this folder.
-4. Open a match report on finalwhistle.org, then click the extension icon.
+## Verify
 
-## Usage
+No dependencies, no build step:
 
-Click **Scrape** while a match report is open to pull in that match. **Load**
-reopens the last scrape from storage; **Clear** wipes it. Hover an opportunity
-row to preview it on the pitch, click to pin that view, click a timeline
-marker to jump straight to any moment in the match.
-
-## Development
-
-No build step — the extension runs directly from source. Tests use Node's
-built-in test runner, no external framework:
-
-```bash
-npm test
+```sh
+npm run verify
 ```
 
-### Project structure
-
-| File | Role |
-|---|---|
-| `parser.js` | Merges the narrative + telemetry stream into a flat, per-opportunity `steps[]` model. This is the core logic — see the file header for the step-type reference. |
-| `viewer.js` | Renders the whole UI from a parsed match — pitch, timeline, list, and tabs. See the file header for a section map. |
-| `viewer.html` | Markup + styling for the viewer page. |
-| `scraper.js` | Reads narrative/telemetry/stats off the live FinalWhistle DOM. Injected into the page tab on demand. |
-| `background.js` | Service worker — toolbar click handling and relaying scrape requests. |
-| `utils.js` | Small helpers shared between `background.js` and `viewer.js`. |
-| `parser.test.js`, `viewer.test.js` | Regression tests. |
-
-### Contributing
-
-- Parser changes should be backed by a test in `parser.test.js`. Where
-  possible, base new cases on wording/structure you've actually seen in a real
-  match rather than guessed narrative text — FinalWhistle's exact phrasing is
-  what the regexes match against, so invented wording can pass a test while
-  silently not matching the real site.
-- Keep comments to the *why*, not the *what* — the code should read clearly on
-  its own for anything that isn't a non-obvious constraint or tradeoff.
-- Run `npm test` and `node --check <file>` on anything you touch before
-  opening a PR.
+Runs `node --check` on every file, 45 parser/security/presentation tests, and a static audit (permissions, CSP, sink scan, PNG structure).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT, per the upstream project — see [LICENSE](LICENSE). Upstream authorship: Billy McSkintos. Hardening and additional tests by the snapshot author.

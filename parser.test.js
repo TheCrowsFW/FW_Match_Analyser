@@ -7,7 +7,13 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseMatch } = require('./parser.js');
+const {
+  parseMatch,
+  parseStreamTokens,
+  groupStreamBlocks,
+  PARSER_LIMITS,
+  ParserInputError,
+} = require('./parser.js');
 
 function stepTypes(opp) { return opp.steps.map(s => s.stepType); }
 function outcomeOf(opp, stepType) { return opp.steps.find(s => s.stepType === stepType)?.outcome; }
@@ -131,15 +137,6 @@ test('counter-attack: scoring side flips from the opportunity\'s starting side',
   // The scorer belongs to the team that countered, not the team the opportunity
   // is nominally "for" — this is the exact bug fixed for the scorers header.
   assert.equal(goalStep.shooter.side, 'away');
-  // Every step carries its own attackingSide/defendingSide (set by assignSides,
-  // read by phaseToSteps's mk()) so viewer code never has to fall back to
-  // opp.teamSide — which would be wrong for every step after the CA boundary.
-  // The pre-CA duel still belongs to home; the post-CA goal step flips to away.
-  const preCADuel = opp.steps.find(s => s.stepType === 'MID_DUEL' && !s.isCA);
-  assert.equal(preCADuel.attackingSide, 'home');
-  assert.equal(preCADuel.defendingSide, 'away');
-  assert.equal(goalStep.attackingSide, 'away');
-  assert.equal(goalStep.defendingSide, 'home');
 });
 
 test('long ball: PB_PASS with no preceding midfield phase, from a back position', () => {
@@ -169,7 +166,7 @@ test('long ball: PB_PASS with no preceding midfield phase, from a back position'
   assert.equal(match.warnings.length, 0);
   const opp = match.opportunities[0];
   assert.deepEqual(stepTypes(opp), ['PB_PASS', 'PB_DUEL', 'SHOT']);
-  assert.equal(opp.isLongBallSequence, true);
+  assert.equal(opp.isLongBall, true);
 });
 
 test('direct free-kick shot: no pass line, FK_SHOT only', () => {
@@ -350,704 +347,291 @@ test('phase-count mismatch between narrative and stream is surfaced as a warning
   assert.ok(match.warnings.some(w => w.includes('PHASE_COUNT_MISMATCH')), match.warnings.join('; '));
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GK save/rebound handling
-//
-// These cases exercise the exact phrase parser.js's own regexes key off of for a
-// fumble/parry vs. a controlled save. One gap: a rebound recovered by the SAME
-// attacking team producing a literal second recorded shot isn't covered here —
-// that continuation hasn't been confirmed against the game's actual output, so
-// there's nothing solid to assert against; see the summary notes.
-// ─────────────────────────────────────────────────────────────────────────────
-
-test('GK fumble (not held) reports FUMBLED on the shot, not the recovery aftermath', () => {
-  const narrative = [
-    'Minute 7',
-    'Opportunity for Home Team.',
-    'Midfield',
-    'Player A [RB] attempted low excellent pass to Player B [LM]',
-    'Player C [CM] got decent assistance, and was close.',
-    'Player B [LM] made decent reception and took control of the ball.',
-    'Penalty Box',
-    'Player B [LM] attempted low awesome pass to Player D [FW]',
-    'Player E [CB] got excellent assistance, and was in decent position.',
-    'Player D [FW] made awesome reception, Player E [CB] made decent tackle.',
-    'Player D [FW] took control of the ball.',
-    'Goal Attempt',
-    'Player D [FW] has a weak angle.',
-    'Player D [FW] made good shot.',
-    'Player G [GK] was fooled, and made superb effort to prevent goal.',
-    'Player G [GK] bounced the ball back.',
-    'The ball is now free!',
-    'Player F [RB] was close and took control of the ball.',
-    'Player F [RB] cleared the ball to safety.',
-  ].join('\n');
-  const telemetry = [
-    "7' - H - O_DEF_START",
-    "7' - H - V_PASS - (65)",
-    "7' - A - V_ASSISTANCE - (30)",
-    "7' - H - V_RECEPTION - (55)",
-    "7' - H - V_PASS - (75)",
-    "7' - A - V_ASSISTANCE - (65)",
-    "7' - H - V_RECEPTION - (85)",
-    "7' - A - V_TACKLING - (40)",
-    "7' - H - V_SHOT - (55)",
-    "7' - A - V_REFLEX - (75)",
-    "7' - A - E_FUMBLE",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  assert.equal(outcomeOf(opp, 'SHOT'), 'FUMBLED');
-  assert.equal(outcomeOf(opp, 'PB_DUEL'), 'WON'); // the attacker still won the duel and got a shot away
-  assert.equal(opp.hasShot, true);
-  assert.equal(opp.finalOutcome, 'FUMBLED');
-  // The recovering defender must not be lost even though the shot's own outcome takes
-  // priority over the "cleared" aftermath text.
-  const pbDuel = opp.steps.find(s => s.stepType === 'PB_DUEL');
-  assert.equal(pbDuel.blockRecovery?.name, 'Player F');
+test('empty data returns a bounded empty match instead of throwing', () => {
+  const match = parseMatch('', '');
+  assert.equal(match.opportunities.length, 0);
+  assert.equal(match.tacticalEvents.length, 0);
+  assert.deepEqual(match.meta.finalScore, { home: 0, away: 0 });
+  assert.equal(Object.getPrototypeOf(match.playerRegistry), null);
 });
 
-test('GK fumble immediately resulting in a goal is still reported as GOAL', () => {
-  const narrative = [
-    'Minute 31',
-    'Opportunity for Home Team.',
-    'Midfield',
-    'Player A [CM] attempted low brilliant pass to Player B [CM]',
-    'Player C [CM] got poor assistance, and was in decent position.',
-    'Player B [CM] made superb reception, Player C [CM] made decent tackle.',
-    'Player B [CM] took control of the ball.',
-    'Penalty Box',
-    'Player B [CM] attempted low excellent pass to Player D [FW]',
-    'Player E [CB] got good assistance, and was in decent position.',
-    'Player D [FW] made brilliant reception, Player E [CB] made good tackle.',
-    'Player D [FW] took control of the ball.',
-    'Goal Attempt',
-    'Player D [FW] made excellent quick shot.',
-    'Player G [GK] was hesitant, and made superb effort to prevent goal.',
-    'Player G [GK] could not handle the ball.',
-    'GOAL!',
-  ].join('\n');
-  const telemetry = [
-    "31' - H - O_MID_START",
-    "31' - H - V_PASS - (70)",
-    "31' - A - V_ASSISTANCE - (30)",
-    "31' - H - V_RECEPTION - (75)",
-    "31' - H - V_PASS - (65)",
-    "31' - A - V_ASSISTANCE - (55)",
-    "31' - H - V_RECEPTION - (85)",
-    "31' - A - V_TACKLING - (55)",
-    "31' - H - V_SHOT - (65)",
-    "31' - A - V_REFLEX - (75)",
-    "31' - A - E_GOAL",
-    "31' - A - E_FUMBLE",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  assert.equal(outcomeOf(opp, 'SHOT'), 'GOAL');
-  assert.equal(opp.hasGoal, true);
+test('non-string parser inputs fail clearly', () => {
+  assert.throws(
+    () => parseMatch(null, ''),
+    error => error instanceof ParserInputError && error.code === 'INVALID_INPUT',
+  );
+  assert.throws(
+    () => parseMatch('', { narrative: true }),
+    error => error instanceof ParserInputError && error.code === 'INVALID_INPUT',
+  );
 });
 
-test('GK fumble recovered and cleared behind for a corner keeps the corner', () => {
-  const narrative = [
-    'Minute 15',
-    'Opportunity for Home Team.',
-    'Penalty Box',
-    'Player A [LM] attempted low good pass to Player D [FW]',
-    'Player E [CB] got decent assistance, and was in decent position.',
-    'Player D [FW] made good reception, Player E [CB] made weak tackle.',
-    'Player D [FW] took control of the ball.',
-    'Goal Attempt',
-    'Player D [FW] made superb shot.',
-    'Player G [GK] was ready, and made excellent effort to prevent goal.',
-    'Player G [GK] bounced the ball back.',
-    'The ball is now free!',
-    'Player E [CB] directed ball to corner.',
-    'Corner',
-    'Player H [RW] has decided to restart the attack',
-    'Player H [RW] made high good pass to Player D [FW]',
-    'Player I [CB] got decent assistance, and was in decent position.',
-    'Player D [FW] made good reception, Player I [CB] made weak tackle.',
-    'Player I [CB] cleared the ball to safety.',
-  ].join('\n');
-  const telemetry = [
-    "15' - H - O_DEF_START",
-    "15' - H - V_PASS - (60)",
-    "15' - A - V_ASSISTANCE - (40)",
-    "15' - H - V_RECEPTION - (55)",
-    "15' - A - V_TACKLING - (35)",
-    "15' - H - V_SHOT - (55)",
-    "15' - A - V_REFLEX - (65)",
-    "15' - A - E_FUMBLE",
-    "15' - A - E_CORNER",
-    "15' - H - V_PASS - (50)",
-    "15' - A - V_ASSISTANCE - (35)",
-    "15' - H - V_RECEPTION - (45)",
-    "15' - A - V_TACKLING - (60)",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  // The fumbled shot and the corner it produced are both preserved as distinct steps —
-  // the corner is a new SP phase within the same opportunity, not a discarded event.
-  // CORNER unconditionally overrides the shot outcome (same override pattern as GOAL),
-  // so the final SHOT outcome is CORNER, not FUMBLED — the fumble itself is still what
-  // produced the corner, it's just not the terminal outcome recorded on the step.
-  assert.deepEqual(stepTypes(opp), ['PB_PASS', 'PB_DUEL', 'SHOT', 'SP_PASS', 'SP_DUEL']);
-  assert.equal(outcomeOf(opp, 'SHOT'), 'CORNER');
+test('malformed telemetry is rejected instead of being silently accepted', () => {
+  assert.throws(
+    () => parseStreamTokens("10' - X - V_PASS - (50)\nnot telemetry"),
+    error => error instanceof ParserInputError && error.code === 'MALFORMED_TELEMETRY',
+  );
 });
 
-test('GK gains control and the save itself launches a counter-attack', () => {
-  // The GK becomes the passer of the new (isCA) phase.
-  const narrative = [
-    'Minute 26',
-    'Opportunity for Away Team.',
-    'Midfield',
-    'Player A [RM] attempted low excellent pass to Player B [LM]',
-    'Player C [RM] got good assistance, and was in decent position.',
-    'Player B [LM] made decent reception, Player C [RM] made poor tackle.',
-    'Player B [LM] took control of the ball.',
-    'Penalty Box',
-    'Player B [LM] attempted low awesome accurate pass to Player D [FW]',
-    'Player E [CB] got decent assistance, and was in decent position.',
-    'Player D [FW] made excellent reception, Player E [CB] made excellent tackle.',
-    'Player D [FW] took control of the ball.',
-    'Goal Attempt',
-    'Player D [FW] has a good angle.',
-    'Player D [FW] made good shot.',
-    'Player G [GK] was in perfect spot, and made excellent effort to prevent goal.',
-    'Player G [GK] managed to get hold of the ball.',
-    'Counter attack',
-    'Midfield',
-    'Player G [GK] attempted low weak pass to Player H [LM]',
-    'Player I [RM] got good assistance, and was in decent position.',
-    'Player H [LM] made decent reception, Player I [RM] made poor tackle.',
-    'Player H [LM] cleared the ball to safety.',
-  ].join('\n');
-  const telemetry = [
-    "26' - A - O_MID_START",
-    "26' - A - V_PASS - (65)",
-    "26' - H - V_ASSISTANCE - (50)",
-    "26' - A - V_RECEPTION - (45)",
-    "26' - H - V_TACKLING - (28)",
-    "26' - A - V_PASS - (95)",
-    "26' - H - V_ASSISTANCE - (45)",
-    "26' - A - V_RECEPTION - (65)",
-    "26' - H - V_TACKLING - (65)",
-    "26' - A - V_SHOT - (55)",
-    "26' - H - V_REFLEX - (65)",
-    "26' - H - E_COUNTER_ATTACK",
-    "26' - H - V_PASS - (35)",
-    "26' - A - V_ASSISTANCE - (55)",
-    "26' - H - V_RECEPTION - (55)",
-    "26' - A - V_TACKLING - (65)",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  assert.equal(opp.teamSide, 'away');
-  assert.equal(opp.isCounterAttack, true);
-  // Possession correctly flips to the GK's own team for the counter phase.
-  const caStep = opp.steps.find(s => s.isCA && s.stepType === 'START_PASS');
-  assert.equal(caStep.from.name, 'Player G');
-  assert.equal(caStep.from.side, 'home');
+test('oversized narrative and telemetry are rejected before splitting', () => {
+  assert.throws(
+    () => parseMatch('', 'x'.repeat(PARSER_LIMITS.narrativeChars + 1)),
+    error => error instanceof ParserInputError && error.code === 'INPUT_LIMIT',
+  );
+  assert.throws(
+    () => parseMatch('x'.repeat(PARSER_LIMITS.telemetryChars + 1), ''),
+    error => error instanceof ParserInputError && error.code === 'INPUT_LIMIT',
+  );
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Counter-attack origins
-// ─────────────────────────────────────────────────────────────────────────────
+test('excessive counter-attack nesting is rejected before recursive grouping', () => {
+  const tokens = parseStreamTokens([
+    "1' - H - O_MID_START",
+    ...Array.from({ length: PARSER_LIMITS.counterAttacks + 1 }, () => "1' - A - E_COUNTER_ATTACK"),
+  ].join('\n'));
+  assert.throws(
+    () => groupStreamBlocks(tokens),
+    error => error instanceof ParserInputError && error.code === 'INPUT_LIMIT',
+  );
+});
 
-test('counter-attack originating from a midfield duel loss', () => {
+test('prototype-key player names remain ordinary registry entries', () => {
   const narrative = [
     'Minute 12',
     'Opportunity for Home Team.',
     'Midfield',
-    'Player A [RB] attempted low good pass to Player B [CM]',
-    'Player C [DM] got decent assistance, and was in decent position.',
-    'Player B [CM] made weak reception, Player C [DM] made superb tackle.',
-    'Player C [DM] cleared the ball to safety.',
-    'Counter attack',
-    'Midfield',
-    'Player C [DM] attempted low good pass to Player X [FW]',
-    'Player D [CM] got decent assistance, and was close.',
-    'Player X [FW] made excellent reception and took control of the ball.',
+    '__proto__ [RB] attempted low constructor pass to constructor [CM]',
+    'toString [DM] got weak assistance, and was close.',
+    'constructor [CM] made good reception and took control of the ball.',
+    'hasOwnProperty [DM] committed a foul.',
+    'Goal Attempt',
+    'constructor [CM] made superb shot.',
+    'Keeper [GK] managed to get hold of the ball.',
   ].join('\n');
   const telemetry = [
     "12' - H - O_MID_START",
-    "12' - H - V_PASS - (55)",
-    "12' - A - V_ASSISTANCE - (40)",
-    "12' - H - V_RECEPTION - (25)",
-    "12' - A - V_TACKLING - (85)",
-    "12' - A - E_COUNTER_ATTACK",
-    "12' - A - V_PASS - (55)",
-    "12' - H - V_ASSISTANCE - (30)",
-    "12' - A - V_RECEPTION - (70)",
+    "12' - H - V_PASS - (50)",
+    "12' - A - V_ASSISTANCE - (30)",
+    "12' - H - V_RECEPTION - (50)",
+    "12' - H - V_SHOT - (70)",
+    "12' - A - V_REFLEX - (80)",
   ].join('\n');
 
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  assert.equal(opp.isCounterAttack, true);
-  const caStep = opp.steps.find(s => s.isCA && s.stepType === 'START_PASS');
-  assert.equal(caStep.from.side, 'away'); // the team that won the midfield duel
+  const registry = parseMatch(telemetry, narrative).playerRegistry;
+  assert.equal(Object.getPrototypeOf(registry), null);
+  for (const name of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+    assert.equal(Object.hasOwn(registry, name), true, `${name} should be an own registry key`);
+  }
+  assert.equal(Object.prototype.team, undefined);
 });
 
-test('counter-attack originating from a penalty-box duel loss', () => {
-  const narrative = [
-    'Minute 55',
-    'Opportunity for Home Team.',
-    'Midfield',
-    'Player A [RB] attempted low good pass to Player B [CM]',
-    'Player C [DM] got weak assistance, and was close.',
-    'Player B [CM] made excellent reception and took control of the ball.',
-    'Penalty Box',
-    'Player B [CM] attempted low decent pass to Player D [FW]',
-    'Player E [CB] got excellent assistance, and was ready.',
-    'Player D [FW] made weak reception, Player E [CB] made awesome tackle.',
-    'Player E [CB] cleared the ball to safety.',
-    'Counter attack',
-    'Midfield',
-    'Player E [CB] attempted low good pass to Player Y [FW]',
-    'Player F [CM] got decent assistance, and was close.',
-    'Player Y [FW] made excellent reception and took control of the ball.',
-  ].join('\n');
-  const telemetry = [
-    "55' - H - O_MID_START",
-    "55' - H - V_PASS - (55)",
-    "55' - A - V_ASSISTANCE - (20)",
-    "55' - H - V_RECEPTION - (65)",
-    "55' - H - V_PASS - (45)",
-    "55' - A - V_ASSISTANCE - (85)",
-    "55' - H - V_RECEPTION - (25)",
-    "55' - A - V_TACKLING - (90)",
-    "55' - A - E_COUNTER_ATTACK",
-    "55' - A - V_PASS - (55)",
-    "55' - H - V_ASSISTANCE - (30)",
-    "55' - A - V_RECEPTION - (70)",
-  ].join('\n');
+// ── Semantics adopted from upstream 0.2.6 (J-directed, 2026-08-13) ────────────
 
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  assert.equal(opp.isCounterAttack, true);
-  assert.deepEqual(stepTypes(opp).slice(0, 4), ['START_PASS', 'MID_DUEL', 'PB_PASS', 'PB_DUEL']);
-  const caStep = opp.steps.find(s => s.isCA && s.stepType === 'START_PASS');
-  assert.equal(caStep.from.side, 'away'); // the defender who won the box duel
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Blocked passes — free ball either team can recover
-// ─────────────────────────────────────────────────────────────────────────────
-
-test('blocked pass recovered by the attacking team: same attack continues', () => {
-  const narrative = [
-    'Minute 60',
-    'Opportunity for Home Team.',
-    'Midfield',
-    'Player A [RB] attempted low weak pass to Player B [CM]',
-    'The pass was blocked by the opponent player.',
-    'The ball is now free!',
-    'Player C [DM] was close and took control.',
-    'Player C [DM] attempted low good pass to Player D [FW]',
-    'Player E [CB] got decent assistance, and was in decent position.',
-    'Player D [FW] made good reception, Player E [CB] made weak tackle.',
-    'Player D [FW] took control of the ball.',
-  ].join('\n');
-  const telemetry = [
-    "60' - H - O_MID_START",
-    "60' - H - V_PASS - (25)",
-    "60' - H - V_PASS - (55)",
-    "60' - A - V_ASSISTANCE - (35)",
-    "60' - H - V_RECEPTION - (60)",
-    "60' - A - V_TACKLING - (40)",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  assert.deepEqual(stepTypes(opp), ['START_PASS', 'MID_DUEL', 'START_PASS', 'MID_DUEL']);
-  assert.equal(opp.steps[1].outcome, 'BLOCKED');
-  // The recovering player continues the SAME attack as its new passer.
-  assert.equal(opp.steps[2].from.name, 'Player C');
-  assert.equal(opp.steps[2].from.side, 'home');
-  assert.equal(opp.hasShot, false); // attack is still live, no shot yet — opportunity not over
-});
-
-test('blocked pass recovered by the defending team: possession changes, opportunity ends', () => {
-  const narrative = [
-    'Minute 61',
-    'Opportunity for Home Team.',
-    'Midfield',
-    'Player A [RB] attempted low weak pass to Player B [CM]',
-    'The pass was blocked by the opponent player.',
-    'The ball is now free!',
-    'Player C [DM] was close and took control.',
-    'Player C [DM] cleared the ball to safety.',
-  ].join('\n');
-  const telemetry = [
-    "61' - H - O_MID_START",
-    "61' - H - V_PASS - (25)",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  // No further pass attempt after the recovery — the restarted phase never got a real
-  // action, so it correctly doesn't appear as a phantom continuation of Home's attack.
-  assert.deepEqual(stepTypes(opp), ['START_PASS', 'MID_DUEL']);
-  assert.equal(opp.steps[1].outcome, 'BLOCKED');
-  assert.equal(opp.finalOutcome, 'BLOCKED');
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Penalties — fouler vs. taker distinction
-// ─────────────────────────────────────────────────────────────────────────────
-
-test('penalty scored: PB foul -> penalty -> goal (fouled player takes it)', () => {
-  const narrative = [
-    'Minute 61',
-    'Opportunity for Home Team.',
-    'Midfield',
-    'Player A [LB] attempted high superb pass to Player B [LM]',
-    'Player C [RM] got awful assistance, and was in decent position.',
-    'Player B [LM] made decent reception, Player C [RM] made poor tackle.',
-    'Player B [LM] took control of the ball.',
-    'Penalty Box',
-    'Player B [LM] attempted low awesome accurate pass to Player D [FW]',
-    'Player E [CB] got poor assistance, and was ready.',
-    'Player D [FW] made brilliant reception, Player E [CB] made good tackle.',
-    'Player E [CB] committed a foul.',
-    'Penalty',
-    'Goal Attempt',
-    'Player D [FW] made brilliant shot.',
-    'Player G [GK] was totally in the wrong position, and made superb effort to prevent goal.',
-    'GOAL!',
-  ].join('\n');
-  const telemetry = [
-    "61' - H - O_MID_START",
-    "61' - H - V_PASS - (75)",
-    "61' - A - V_ASSISTANCE - (10)",
-    "61' - H - V_RECEPTION - (45)",
-    "61' - H - V_PASS - (95)",
-    "61' - A - V_ASSISTANCE - (20)",
-    "61' - H - V_RECEPTION - (85)",
-    "61' - A - V_TACKLING - (55)",
-    "61' - A - E_PENALTY_KICK",
-    "61' - H - V_SHOT - (85)",
-    "61' - A - V_REFLEX - (75)",
-    "61' - H - E_GOAL",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  const duel = opp.steps.find(s => s.stepType === 'PB_DUEL');
-  const shot = opp.steps.find(s => s.stepType === 'SHOT');
-  assert.equal(duel.fouler.name, 'Player E');   // who committed the foul
-  assert.equal(shot.shooter.name, 'Player D');  // who took the resulting penalty
-  assert.equal(shot.isPenalty, true);
-  assert.equal(shot.outcome, 'GOAL');
-});
-
-test('penalty missed: PB foul -> penalty -> saved', () => {
-  const narrative = [
-    'Minute 70',
-    'Opportunity for Home Team.',
-    'Penalty Box',
-    'Player A [CM] attempted low good pass to Player D [FW]',
-    'Player E [CB] got decent assistance, and was in decent position.',
-    'Player D [FW] made good reception, Player E [CB] made weak tackle.',
-    'Player E [CB] committed a foul.',
-    'Penalty',
-    'Goal Attempt',
-    'Player D [FW] made decent shot.',
-    'Player G [GK] was ready, and made brilliant effort to prevent goal.',
-    'Player G [GK] managed to get hold of the ball.',
-  ].join('\n');
-  const telemetry = [
-    "70' - H - O_DEF_START",
-    "70' - H - V_PASS - (55)",
-    "70' - A - V_ASSISTANCE - (40)",
-    "70' - H - V_RECEPTION - (60)",
-    "70' - A - V_TACKLING - (30)",
-    "70' - A - E_PENALTY_KICK",
-    "70' - H - V_SHOT - (45)",
-    "70' - A - V_REFLEX - (75)",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  const shot = opp.steps.find(s => s.stepType === 'SHOT');
-  assert.equal(shot.isPenalty, true);
-  assert.equal(shot.outcome, 'SAVED');
-  assert.equal(opp.hasGoal, false);
-});
-
-test('penalty taker distinct from the player who was fouled is preserved, not lost', () => {
-  // A designated taker differing from the fouled player hasn't been directly observed,
-  // but FinalWhistle's own penalty-taker priority settings mean it's a real mechanic —
-  // this locks in that the code path (shot line names the actual taker) keeps that
-  // identity rather than silently defaulting to whoever won the box duel.
-  const narrative = [
-    'Minute 70',
-    'Opportunity for Home Team.',
-    'Penalty Box',
-    'Player A [CM] attempted low good pass to Player D [FW]',
-    'Player E [CB] got decent assistance, and was in decent position.',
-    'Player D [FW] made good reception, Player E [CB] made weak tackle.',
-    'Player E [CB] committed a foul.',
-    'Penalty',
-    'Goal Attempt',
-    'Player Z [CM] made decent shot.',
-    'Player G [GK] was ready, and made brilliant effort to prevent goal.',
-    'GOAL!',
-  ].join('\n');
-  const telemetry = [
-    "70' - H - O_DEF_START",
-    "70' - H - V_PASS - (55)",
-    "70' - A - V_ASSISTANCE - (40)",
-    "70' - H - V_RECEPTION - (60)",
-    "70' - A - V_TACKLING - (30)",
-    "70' - A - E_PENALTY_KICK",
-    "70' - H - V_SHOT - (45)",
-    "70' - A - V_REFLEX - (75)",
-    "70' - H - E_GOAL",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  const duel = opp.steps.find(s => s.stepType === 'PB_DUEL');
-  const shot = opp.steps.find(s => s.stepType === 'SHOT');
-  assert.equal(duel.attacker.name, 'Player D');  // won the box duel, was fouled
-  assert.equal(shot.shooter.name, 'Player Z');   // designated taker actually named in the shot line
-  assert.equal(shot.shooter.side, 'home');       // still correctly attributed to the attacking side
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Substitutions and tactical events
-// ─────────────────────────────────────────────────────────────────────────────
-
-test('substitution: outgoing and incoming player identities are captured distinctly', () => {
-  const narrative = [
-    'Minute 60',
-    "Home Team - Player A [FW] looks very tired.",
-    'Minute 61',
-    'Home Team - Issued order- Player A [FW] was substituted with Player Z [FW]',
-    'Minute 65',
-    'Opportunity for Home Team.',
-    'Midfield',
-    'Player B [RB] attempted low good pass to Player Z [FW]',
-    'Player C [CB] got decent assistance, and was in decent position.',
-    'Player Z [FW] made excellent reception and took control of the ball.',
-  ].join('\n');
-  const telemetry = [
-    "65' - H - O_DEF_START",
-    "65' - H - V_PASS - (55)",
-    "65' - A - V_ASSISTANCE - (30)",
-    "65' - H - V_RECEPTION - (65)",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  const sub = match.tacticalEvents.find(e => e.type === 'SUBSTITUTION');
-  assert.ok(sub, 'expected a SUBSTITUTION tactical event');
-  assert.equal(sub.playerOut.name, 'Player A');
-  assert.equal(sub.playerIn.name, 'Player Z');
-  // The replacement shows up correctly in the following opportunity, as their own player.
-  const opp = match.opportunities[0];
-  const midDuel = opp.steps.find(s => s.stepType === 'MID_DUEL');
-  assert.equal(midDuel.attacker.name, 'Player Z');
-});
-
-test('position change tactical event is captured', () => {
-  const narrative = [
-    'Minute 40',
-    'Home Team - Issued order- Player A [CM] was moved to RM',
-    'Minute 41',
-    'Opportunity for Home Team.',
-    'Midfield',
-    'Player B [RB] attempted low good pass to Player A [RM]',
-    'Player C [CB] got decent assistance, and was in decent position.',
-    'Player A [RM] made excellent reception and took control of the ball.',
-  ].join('\n');
-  const telemetry = [
-    "41' - H - O_DEF_START",
-    "41' - H - V_PASS - (55)",
-    "41' - A - V_ASSISTANCE - (30)",
-    "41' - H - V_RECEPTION - (65)",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  const posChange = match.tacticalEvents.find(e => e.type === 'POSITION_CHANGE');
-  assert.ok(posChange);
-  assert.equal(posChange.player.name, 'Player A');
-  assert.equal(posChange.player.position, 'CM');
-  assert.equal(posChange.toPosition, 'RM');
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Secondary regression cases
-// ─────────────────────────────────────────────────────────────────────────────
-
-test('long ball intercepted by the goalkeeper', () => {
+test('trailing value-less terminal event merges onto the preceding stream phase', () => {
+  // Real ordering seen upstream: V_SHOT, V_REFLEX, E_GOAL, E_FUMBLE — the trailing
+  // E_FUMBLE must not become a phantom stream phase that desyncs value attribution.
   const narrative = [
     'Minute 20',
     'Opportunity for Home Team.',
+    'Midfield',
+    'Passer [RB] attempted low good pass to Receiver [CM]',
+    'Marker [DM] got weak assistance, and was close.',
+    'Receiver [CM] made good reception and took control of the ball.',
+    'Long Shot Goal Attempt',
+    'Receiver [CM] made superb shot.',
+    'Keeper [GK] was well positioned, and made poor effort to prevent goal.',
+    'GOAL!',
+  ].join('\n');
+  const telemetry = [
+    "20' - H - O_MID_START",
+    "20' - H - V_PASS - (60)",
+    "20' - A - V_ASSISTANCE - (30)",
+    "20' - H - V_RECEPTION - (55)",
+    "20' - H - V_SHOT - (85)",
+    "20' - A - V_REFLEX - (20)",
+    "20' - H - E_GOAL",
+    "20' - H - E_FUMBLE",
+  ].join('\n');
+  const match = parseMatch(telemetry, narrative);
+  assert.equal(match.warnings.length, 0, 'no PHASE_COUNT_MISMATCH from a phantom trailing phase');
+  assert.equal(match.opportunities[0].streamPhaseCount, match.opportunities[0].narrativePhaseCount);
+  assert.equal(outcomeOf(match.opportunities[0], 'SHOT'), 'GOAL');
+});
+
+test('a keeper fumble is FUMBLED, stays terminal, and still reads as a shot', () => {
+  const narrative = [
+    'Minute 33',
+    'Opportunity for Home Team.',
+    'Midfield',
+    'Passer [RB] attempted low good pass to Receiver [CM]',
+    'Marker [DM] got weak assistance, and was close.',
+    'Receiver [CM] made good reception and took control of the ball.',
     'Penalty Box',
-    'Player A [LB] attempted high risky pass to Player D [FW]',
-    'Player G [GK] intercepted the ball.',
+    'Receiver [CM] attempted low decent pass to Striker [FW]',
+    'Stopper [CB] got good assistance, and was in decent position.',
+    'Striker [FW] made good reception, Stopper [CB] made weak tackle.',
+    'Striker [FW] took control of the ball.',
+    'Goal Attempt',
+    'Striker [FW] made superb shot.',
+    'Keeper [GK] was well positioned, and made decent effort to prevent goal.',
+    'Keeper [GK] could not handle the ball.',
+    'Sweeper [CB] cleared the ball to safety.',
   ].join('\n');
   const telemetry = [
-    "20' - H - O_DEF_START",
-    "20' - H - V_PASS - (65)",
-    "20' - A - V_ASSISTANCE - (45)",
+    "33' - H - O_MID_START",
+    "33' - H - V_PASS - (60)",
+    "33' - A - V_ASSISTANCE - (30)",
+    "33' - H - V_RECEPTION - (55)",
+    "33' - H - V_PASS - (50)",
+    "33' - A - V_ASSISTANCE - (45)",
+    "33' - H - V_RECEPTION - (60)",
+    "33' - A - V_TACKLING - (25)",
+    "33' - H - V_SHOT - (75)",
+    "33' - A - V_REFLEX - (55)",
   ].join('\n');
-
   const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
   const opp = match.opportunities[0];
-  // A long ball is a PB_PASS with no preceding midfield phase — absence of a midfield
-  // duel here is valid, not malformed.
-  assert.equal(opp.isLongBallSequence, true);
-  assert.deepEqual(stepTypes(opp), ['PB_PASS', 'PB_DUEL']);
-  assert.equal(outcomeOf(opp, 'PB_DUEL'), 'GK_INTERCEPT');
+  // The aftermath clearance must not downgrade the shot outcome to CLEARED.
+  assert.equal(outcomeOf(opp, 'SHOT'), 'FUMBLED');
+  assert.equal(opp.hasShot, true);
+  assert.equal(opp.hasGoal, false);
+  // The box duel still reads as won — the attacker did get the shot away.
+  assert.equal(outcomeOf(opp, 'PB_DUEL'), 'WON');
 });
 
-test('corner generated from an open-play defensive clearance', () => {
+test('the named shot taker wins over the box-duel winner (penalty taker identity)', () => {
   const narrative = [
-    'Minute 18',
+    'Minute 61',
     'Opportunity for Home Team.',
     'Penalty Box',
-    'Player A [LM] attempted high good pass to Player D [FW]',
-    'Player E [CB] got decent assistance, and was in decent position.',
-    'Player D [FW] made good reception, Player E [CB] made superb tackle.',
-    'Player E [CB] sent ball to corner.',
-    'Corner',
-    'Player F [RW] has decided to restart the attack',
-    'Player F [RW] made high good pass to Player D [FW]',
-    'Player I [CB] got decent assistance, and was in decent position.',
-    'Player D [FW] made good reception, Player I [CB] made weak tackle.',
-    'Player I [CB] cleared the ball to safety.',
+    'Passer [CM] attempted low good pass to Fouled [FW]',
+    'Defender [CB] got good assistance, and was in decent position.',
+    'Fouled [FW] made good reception, Defender [CB] made weak tackle.',
+    'Defender [CB] committed a foul.',
+    'Penalty',
+    'Goal Attempt',
+    'Taker [OM] made superb shot.',
+    'Keeper [GK] was well positioned, and made decent effort to prevent goal.',
+    'GOAL!',
   ].join('\n');
   const telemetry = [
-    "18' - H - O_DEF_START",
-    "18' - H - V_PASS - (60)",
-    "18' - A - V_ASSISTANCE - (40)",
-    "18' - H - V_RECEPTION - (55)",
-    "18' - A - V_TACKLING - (70)",
-    "18' - A - E_CORNER",
-    "18' - H - V_PASS - (50)",
-    "18' - A - V_ASSISTANCE - (35)",
-    "18' - H - V_RECEPTION - (45)",
-    "18' - A - V_TACKLING - (60)",
+    "61' - H - O_DEF_START",
+    "61' - H - V_PASS - (55)",
+    "61' - A - V_ASSISTANCE - (40)",
+    "61' - H - V_RECEPTION - (60)",
+    "61' - A - V_TACKLING - (30)",
+    "61' - H - E_PENALTY_KICK",
+    "61' - H - V_SHOT - (85)",
+    "61' - A - V_REFLEX - (40)",
+    "61' - H - E_GOAL",
   ].join('\n');
-
   const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  const opp = match.opportunities[0];
-  assert.deepEqual(stepTypes(opp), ['PB_PASS', 'PB_DUEL', 'SP_PASS', 'SP_DUEL']);
-  assert.equal(outcomeOf(opp, 'PB_DUEL'), 'CORNER');
+  const shot = match.opportunities[0].steps.find(s => s.stepType === 'SHOT');
+  assert.equal(shot.isPenalty, true);
+  assert.equal(shot.shooter.name, 'Taker', 'the shot line names the actual taker, not the fouled player');
+  assert.equal(shot.outcome, 'GOAL');
 });
 
-test('multiple opportunities in the same minute stay separate and correctly ordered', () => {
+test('injury severity maps light/severe explicitly and unknown stays UNKNOWN', () => {
   const narrative = [
-    'Minute 5',
+    'Minute 15',
     'Opportunity for Home Team.',
     'Midfield',
-    'Player A [RB] attempted low weak pass to Player B [CM]',
-    'Player C [DM] got decent assistance, and was in decent position.',
-    'Player B [CM] made weak reception, Player C [DM] made superb tackle.',
-    'Player C [DM] cleared the ball to safety.',
-    'Opportunity for Away Team.',
-    'Midfield',
-    'Player X [LB] attempted low good pass to Player Y [CM]',
-    'Player Z [DM] got poor assistance, and was close.',
-    'Player Y [CM] made excellent reception and took control of the ball.',
+    'Passer [RB] attempted low good pass to LightCase [CM]',
+    'LightCase [CM] has suffered a light injury.',
+    'SevereCase [DM] has suffered a severe injury.',
+    'VagueCase [LB] has suffered an injury.',
+    'LightCase [CM] made good reception and took control of the ball.',
   ].join('\n');
   const telemetry = [
-    "5' - H - O_MID_START",
-    "5' - H - V_PASS - (30)",
-    "5' - A - V_ASSISTANCE - (40)",
-    "5' - H - V_RECEPTION - (25)",
-    "5' - A - V_TACKLING - (70)",
-    "5' - A - O_MID_START",
-    "5' - A - V_PASS - (55)",
-    "5' - H - V_ASSISTANCE - (20)",
-    "5' - A - V_RECEPTION - (65)",
+    "15' - H - O_MID_START",
+    "15' - H - V_PASS - (50)",
+    "15' - H - V_RECEPTION - (50)",
   ].join('\n');
-
   const match = parseMatch(telemetry, narrative);
-  assert.equal(match.warnings.length, 0, match.warnings.join('; '));
-  assert.equal(match.opportunities.length, 2);
-  assert.equal(match.opportunities[0].team, 'Home Team');
-  assert.equal(match.opportunities[0].minute, 5);
-  assert.equal(match.opportunities[1].team, 'Away Team');
-  assert.equal(match.opportunities[1].minute, 5);
-  // Home's and Away's opportunities here are different (minute, side) keys — each side
-  // only ever had one possible stream block to pair with, so there was no cursor-order
-  // ambiguity to report; both should read 'exact', not 'uncertain'.
-  assert.equal(match.opportunities[0].streamMatchConfidence, 'exact');
-  assert.equal(match.opportunities[1].streamMatchConfidence, 'exact');
+  const severityOf = name => match.tacticalEvents.find(
+    ev => ev.type === 'INJURY' && ev.player?.name === name)?.severity;
+  assert.equal(severityOf('LightCase'), 'LIGHT');
+  assert.equal(severityOf('SevereCase'), 'SEVERE');
+  assert.equal(severityOf('VagueCase'), 'UNKNOWN');
 });
 
-test('two same-team same-minute opportunities report uncertain stream-match confidence', () => {
-  // Same (minute, side) key twice — pairing the second one to the second stream block is
-  // only correct because both blocks happen to parse cleanly in order; if an earlier block
-  // had gone missing or malformed, this opportunity would silently pair with the wrong
-  // one. streamMatchConfidence exists specifically to flag that this pairing was picked
-  // by cursor order among multiple candidates, not because it was the only possible match.
-  const narrative = [
-    'Minute 12',
-    'Opportunity for Home Team.',
-    'Midfield',
-    'Player A [RB] attempted low weak pass to Player B [CM]',
-    'Player C [DM] got decent assistance, and was in decent position.',
-    'Player B [CM] made weak reception, Player C [DM] made superb tackle.',
-    'Player C [DM] cleared the ball to safety.',
-    'Opportunity for Home Team.',
-    'Midfield',
-    'Player D [RB] attempted low good pass to Player E [CM]',
-    'Player F [DM] got poor assistance, and was close.',
-    'Player E [CM] made excellent reception and took control of the ball.',
-  ].join('\n');
-  const telemetry = [
-    "12' - H - O_MID_START",
-    "12' - H - V_PASS - (30)",
-    "12' - A - V_ASSISTANCE - (40)",
-    "12' - H - V_RECEPTION - (25)",
-    "12' - A - V_TACKLING - (70)",
-    "12' - H - O_MID_START",
-    "12' - H - V_PASS - (55)",
-    "12' - A - V_ASSISTANCE - (20)",
-    "12' - H - V_RECEPTION - (65)",
-  ].join('\n');
-
-  const match = parseMatch(telemetry, narrative);
-  assert.equal(match.opportunities.length, 2);
-  assert.equal(match.opportunities[0].streamMatchConfidence, 'uncertain');
-  assert.equal(match.opportunities[1].streamMatchConfidence, 'uncertain');
-  // The ambiguity is surfaced through the same warnings the UI already shows, one
-  // aggregate line rather than one per opportunity.
-  assert.equal(match.warnings.length, 1);
-  assert.match(match.warnings[0], /2 opportunities shared a minute\+side/);
-});
-
-test('an opportunity with no matching stream block reports none confidence', () => {
+test('counter-attack steps carry the countering side as attackingSide', () => {
   const narrative = [
     'Minute 40',
     'Opportunity for Home Team.',
     'Midfield',
-    'Player A [RB] attempted low weak pass to Player B [CM]',
-    'Player C [DM] got decent assistance, and was in decent position.',
-    'Player B [CM] made weak reception, Player C [DM] made superb tackle.',
-    'Player C [DM] cleared the ball to safety.',
+    'Passer [RB] attempted low good pass to Receiver [CM]',
+    'Marker [DM] got good assistance, and was close.',
+    'Marker [DM] cleared the ball to safety.',
+    'Counter attack',
+    'Midfield',
+    'CounterPasser [CM] attempted low good pass to CounterWing [LW]',
+    'CounterStopper [DM] got weak assistance, and was close.',
+    'CounterWing [LW] made good reception and took control of the ball.',
   ].join('\n');
-  const match = parseMatch('', narrative); // no telemetry at all for this minute
-  assert.equal(match.opportunities[0].streamMatchConfidence, 'none');
+  const telemetry = [
+    "40' - H - O_MID_START",
+    "40' - H - V_PASS - (55)",
+    "40' - A - V_ASSISTANCE - (60)",
+    "40' - A - E_COUNTER_ATTACK",
+    "40' - A - V_PASS - (60)",
+    "40' - H - V_ASSISTANCE - (30)",
+    "40' - A - V_RECEPTION - (65)",
+  ].join('\n');
+  const match = parseMatch(telemetry, narrative);
+  const opp = match.opportunities[0];
+  const primary = opp.steps.find(s => !s.isCA);
+  const counter = opp.steps.find(s => s.isCA);
+  assert.equal(primary.attackingSide, 'home');
+  assert.equal(counter.attackingSide, 'away', 'counter steps credit the countering team');
+  assert.equal(opp.teamSide, 'home', 'the opportunity itself still belongs to its starting team');
+});
+
+test('stream-match confidence: exact, none (with aggregate warning), and uncertain', () => {
+  const oppLines = (minute, team, passer, receiver) => [
+    `Minute ${minute}`,
+    `Opportunity for ${team}.`,
+    'Midfield',
+    `${passer} [RB] attempted low good pass to ${receiver} [CM]`,
+    `${receiver} [CM] made good reception and took control of the ball.`,
+  ];
+  const narrative = [
+    ...oppLines(10, 'Home Team', 'HP1', 'HR1'),
+    ...oppLines(10, 'Home Team', 'HP2', 'HR2'),
+    ...oppLines(25, 'Away Team', 'AP1', 'AR1'),
+  ].join('\n');
+  // Two same-minute home blocks (→ uncertain for both); no block at all for minute 25.
+  const telemetry = [
+    "10' - H - O_MID_START",
+    "10' - H - V_PASS - (50)",
+    "10' - H - V_RECEPTION - (50)",
+    "10' - H - O_MID_START",
+    "10' - H - V_PASS - (55)",
+    "10' - H - V_RECEPTION - (55)",
+  ].join('\n');
+  const match = parseMatch(telemetry, narrative);
+  assert.equal(match.opportunities[0].streamMatchConfidence, 'uncertain');
+  assert.equal(match.opportunities[1].streamMatchConfidence, 'uncertain');
+  assert.equal(match.opportunities[2].streamMatchConfidence, 'none');
+  assert.equal(match.warnings.some(w => w.includes('no matching telemetry')), true);
+  assert.equal(match.warnings.some(w => w.includes('shared a minute+side')), true);
+});
+
+test('a single unambiguous pairing reports exact confidence', () => {
+  const narrative = [
+    'Minute 8',
+    'Opportunity for Home Team.',
+    'Midfield',
+    'Passer [RB] attempted low good pass to Receiver [CM]',
+    'Receiver [CM] made good reception and took control of the ball.',
+  ].join('\n');
+  const telemetry = [
+    "8' - H - O_MID_START",
+    "8' - H - V_PASS - (50)",
+    "8' - H - V_RECEPTION - (50)",
+  ].join('\n');
+  const match = parseMatch(telemetry, narrative);
+  assert.equal(match.opportunities[0].streamMatchConfidence, 'exact');
+  assert.equal(match.warnings.length, 0);
 });

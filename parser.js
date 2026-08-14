@@ -24,6 +24,68 @@
  *   V_SHOT / V_REFLEX             → shot step
  */
 
+// Security/resource budgets only. These bounds reject malformed or impractical
+// inputs before allocation; they do not change any match-analysis formula.
+const PARSER_LIMITS = Object.freeze({
+  telemetryChars: 250_000,
+  narrativeChars: 250_000,
+  lines: 5_000,
+  lineChars: 4_000,
+  streamTokens: 10_000,
+  opportunities: 1_000,
+  phases: 5_000,
+  counterAttacks: 32,
+  entityChars: 200,
+  minute: 300,
+  qualityValue: 10_000,
+});
+
+class ParserInputError extends Error {
+  constructor(code, message) {
+    super(`${code}: ${message}`);
+    this.name = 'ParserInputError';
+    this.code = code;
+  }
+}
+
+function boundedLines(value, label, maxChars) {
+  if (typeof value !== 'string') {
+    throw new ParserInputError('INVALID_INPUT', `${label} must be a string.`);
+  }
+  if (value.length > maxChars) {
+    throw new ParserInputError('INPUT_LIMIT', `${label} exceeds ${maxChars.toLocaleString()} characters.`);
+  }
+  const lines = value.split('\n');
+  if (lines.length > PARSER_LIMITS.lines) {
+    throw new ParserInputError('INPUT_LIMIT', `${label} exceeds ${PARSER_LIMITS.lines.toLocaleString()} lines.`);
+  }
+  const tooLong = lines.findIndex(line => line.length > PARSER_LIMITS.lineChars);
+  if (tooLong !== -1) {
+    throw new ParserInputError(
+      'INPUT_LIMIT',
+      `${label} line ${tooLong + 1} exceeds ${PARSER_LIMITS.lineChars.toLocaleString()} characters.`,
+    );
+  }
+  return lines;
+}
+
+function boundedEntity(value, label) {
+  const text = String(value ?? '').trim();
+  if (text.length > PARSER_LIMITS.entityChars) {
+    throw new ParserInputError('INPUT_LIMIT', `${label} exceeds ${PARSER_LIMITS.entityChars} characters.`);
+  }
+  return text;
+}
+
+function boundedInteger(raw, label, max) {
+  if (!/^\d+$/.test(raw)) throw new ParserInputError('MALFORMED_DATA', `${label} is not an unsigned integer.`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value > max) {
+    throw new ParserInputError('INPUT_LIMIT', `${label} exceeds the safe maximum of ${max}.`);
+  }
+  return value;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // QUALITY
 // ─────────────────────────────────────────────────────────────────────────────
@@ -45,6 +107,9 @@ const QUALITY_BANDS = [
 
 function qualityLabel(n) {
   if (n == null) return null;
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > PARSER_LIMITS.qualityValue) {
+    throw new ParserInputError('MALFORMED_DATA', 'Quality value is outside the safe numeric range.');
+  }
   for (const { label, min } of QUALITY_BANDS) if (n >= min) return label;
   return 'awful';
 }
@@ -60,15 +125,40 @@ function qv(n) {
 
 function parseStreamTokens(streamText) {
   const RE = /^(\d+)'\s*-\s*([HA])\s*-\s*(\w+)(?:\s*-\s*\((\d+)\))?$/;
-  return streamText.split('\n').map(l => l.trim()).filter(Boolean).reduce((acc, line) => {
+  const lines = boundedLines(streamText, 'Telemetry', PARSER_LIMITS.telemetryChars)
+    .map(line => line.trim()).filter(Boolean);
+  const tokens = lines.reduce((acc, line, index) => {
     const m = RE.exec(line);
-    if (m) acc.push({ minute: parseInt(m[1]), side: m[2], kind: m[3],
-                       value: m[4] !== undefined ? parseInt(m[4]) : null });
+    if (!m) {
+      throw new ParserInputError('MALFORMED_TELEMETRY', `Telemetry line ${index + 1} has an invalid format.`);
+    }
+    acc.push({
+      minute: boundedInteger(m[1], 'Telemetry minute', PARSER_LIMITS.minute),
+      side: m[2],
+      kind: m[3],
+      value: m[4] !== undefined
+        ? boundedInteger(m[4], 'Telemetry value', PARSER_LIMITS.qualityValue)
+        : null,
+    });
     return acc;
   }, []);
+  if (tokens.length > PARSER_LIMITS.streamTokens) {
+    throw new ParserInputError('INPUT_LIMIT', `Telemetry exceeds ${PARSER_LIMITS.streamTokens.toLocaleString()} tokens.`);
+  }
+  return tokens;
 }
 
 function groupStreamBlocks(tokens) {
+  if (!Array.isArray(tokens) || tokens.length > PARSER_LIMITS.streamTokens) {
+    throw new ParserInputError('INPUT_LIMIT', 'Stream token collection is invalid or oversized.');
+  }
+  const counters = tokens.reduce((n, token) => n + (token?.kind === 'E_COUNTER_ATTACK' ? 1 : 0), 0);
+  if (counters > PARSER_LIMITS.counterAttacks) {
+    throw new ParserInputError(
+      'INPUT_LIMIT',
+      `Telemetry exceeds ${PARSER_LIMITS.counterAttacks} counter-attack boundaries.`,
+    );
+  }
   const segs = []; let cur = null;
   for (const tok of tokens) {
     if (tok.kind.startsWith('O_')) { if (cur) segs.push(cur); cur = { header: tok, tokens: [] }; }
@@ -148,16 +238,18 @@ function buildStreamPhases(tokens) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function parseNarrative(narrativeText) {
-  const ls = narrativeText.split('\n').map(l => l.trim()).filter(Boolean);
-  const opps = [], tactics = [], scoreByMin = {};
+  const ls = boundedLines(narrativeText, 'Narrative', PARSER_LIMITS.narrativeChars)
+    .map(line => line.trim()).filter(Boolean);
+  const opps = [], tactics = [], scoreByMin = Object.create(null);
   let score = { home: 0, away: 0 }, minute = null, teamContext = null;
+  let phaseCount = 0;
 
   // Quick scan for team names
   const teamNames = new Set();
   for (const line of ls) {
     let m;
-    if ((m = line.match(/^Opportunity for (.+?)\.$/)))               teamNames.add(m[1]);
-    if ((m = line.match(/^(.+?) - (?:Issued order-|[A-Z][a-z]+)/))) teamNames.add(m[1].trim());
+    if ((m = line.match(/^Opportunity for (.+?)\.$/)))               teamNames.add(boundedEntity(m[1], 'Team name'));
+    if ((m = line.match(/^(.+?) - (?:Issued order-|[A-Z][a-z]+)/))) teamNames.add(boundedEntity(m[1], 'Team name'));
   }
 
   let currentOpp = null, currentPhase = null, inCA = false, currentRawLines = [];
@@ -172,11 +264,21 @@ function parseNarrative(narrativeText) {
   };
   const flushOpp = () => {
     flushPhase();
-    if (currentOpp) { currentOpp.rawLines = currentRawLines.slice(); opps.push(currentOpp); }
+    if (currentOpp) {
+      currentOpp.rawLines = currentRawLines.slice();
+      opps.push(currentOpp);
+      if (opps.length > PARSER_LIMITS.opportunities) {
+        throw new ParserInputError('INPUT_LIMIT', `Narrative exceeds ${PARSER_LIMITS.opportunities} opportunities.`);
+      }
+    }
     currentOpp = null; inCA = false; currentRawLines = [];
   };
   const startPhase = (type) => {
     flushPhase();
+    phaseCount += 1;
+    if (phaseCount > PARSER_LIMITS.phases) {
+      throw new ParserInputError('INPUT_LIMIT', `Narrative exceeds ${PARSER_LIMITS.phases} phases.`);
+    }
     currentPhase = { phaseType: type, passer: null, target: null, defender: null, gkPlayer: null,
       passType: 'normal', passHeight: null, outcome: null, fouler: null, shotTaker: null,
       blockRecovery: null, yellowCard: null, shotType: null, shotAngle: null,
@@ -188,57 +290,68 @@ function parseNarrative(narrativeText) {
     if (currentOpp) currentRawLines.push(line);
 
     // ── Admin ─────────────────────────────────────────────────────────────────
-    if ((m = line.match(/^Minute (\d+)$/))) { minute = parseInt(m[1]); teamContext = null; continue; }
+    if ((m = line.match(/^Minute (\d+)$/))) {
+      minute = boundedInteger(m[1], 'Narrative minute', PARSER_LIMITS.minute);
+      teamContext = null;
+      continue;
+    }
     if ((m = line.match(/^\[(\d+)-(\d+)\]$/))) {
-      score = { home: parseInt(m[1]), away: parseInt(m[2]) };
+      score = {
+        home: boundedInteger(m[1], 'Home score', 100),
+        away: boundedInteger(m[2], 'Away score', 100),
+      };
       if (minute !== null) scoreByMin[minute] = { ...score }; continue;
     }
     if (/Half Time/.test(line))                    { tactics.push({ minute, type: 'HALF_TIME' }); continue; }
     if (/referee blew the final whistle/.test(line)) continue;
 
     if ((m = line.match(/^(.+?) - (.+?) \[([A-Z]+)\] looks (very tired|tired)\.$/)))
-      { tactics.push({ minute, type: 'TIREDNESS', team: m[1].trim(),
-          player: { name: m[2].trim(), position: m[3] },
+      { tactics.push({ minute, type: 'TIREDNESS', team: boundedEntity(m[1], 'Team name'),
+          player: player(m[2], m[3]),
           level: m[4] === 'very tired' ? 'VERY_TIRED' : 'TIRED' }); continue; }
 
     // Injury — appears inline within a phase, not as a standalone admin line, so it
     // has no team prefix. FinalWhistle only has two real injury tiers, Light and Severe
     // (a Light Injury can later progress to Severe) — classify explicitly rather than
     // defaulting anything unrecognized to the more severe tier, since a missing or
-    // unfamiliar qualifier isn't evidence either way.
+    // unfamiliar qualifier isn't evidence either way. (Adopted from upstream 0.2.6.)
     if ((m = line.match(/^(.+?) \[([A-Z]+)\] has suffered an? (\w+ )?injury\.$/))) {
       const qualifier = m[3]?.trim().toLowerCase();
       const severity = qualifier === 'light' ? 'LIGHT' : qualifier === 'severe' ? 'SEVERE' : 'UNKNOWN';
-      tactics.push({ minute, type: 'INJURY',
-        player: { name: m[1].trim(), position: m[2] }, severity });
+      tactics.push({ minute, type: 'INJURY', player: player(m[1], m[2]), severity });
       continue;
     }
 
     if (line.includes('Issued order-')) {
-      const team = line.split(' - ')[0].trim();
+      const team = boundedEntity(line.split(' - ')[0], 'Team name');
       if      ((m = line.match(/Issued order- (.+?) \[([A-Z]+)\] was substituted with (.+)$/)))
         tactics.push({ minute, type: 'SUBSTITUTION', team,
-          playerOut: { name: m[1].trim(), position: m[2] }, playerIn: parsePlayerToken(m[3].trim()) });
+          playerOut: player(m[1], m[2]), playerIn: parsePlayerToken(m[3].trim()) });
       else if ((m = line.match(/Issued order- (.+?) \[([A-Z]+)\] was moved to ([A-Z]+)$/)))
         tactics.push({ minute, type: 'POSITION_CHANGE', team,
-          player: { name: m[1].trim(), position: m[2] }, toPosition: m[3] });
+          player: player(m[1], m[2]), toPosition: boundedEntity(m[3], 'Player position') });
       else if ((m = line.match(/Issued order- Change mentality to ([A-Z_]+)$/)))
-        tactics.push({ minute, type: 'MENTALITY_CHANGE', team, mentality: m[1] });
+        tactics.push({ minute, type: 'MENTALITY_CHANGE', team, mentality: boundedEntity(m[1], 'Mentality') });
       else if ((m = line.match(/Issued order- Change (?:middle )?order to ([A-Z_]+)$/)))
-        tactics.push({ minute, type: 'STYLE_CHANGE', team, style: m[1] });
+        tactics.push({ minute, type: 'STYLE_CHANGE', team, style: boundedEntity(m[1], 'Style') });
       continue;
     }
 
     if ((m = line.match(/^Isolate Player - (.+?) \[([A-Z]+)\]$/)))
       { tactics.push({ minute, type: 'ISOLATE', issuingTeam: teamContext,
-          target: { name: m[1].trim(), position: m[2] } }); teamContext = null; continue; }
+          target: player(m[1], m[2]) }); teamContext = null; continue; }
 
     if (teamNames.has(line)) { teamContext = line; continue; }
 
     // ── Opportunity ───────────────────────────────────────────────────────────
     if ((m = line.match(/^Opportunity for (.+?)\.$/))) {
       flushOpp();
-      currentOpp = { minute, team: m[1], phases: [], scoreAtStart: { ...score } };
+      currentOpp = {
+        minute,
+        team: boundedEntity(m[1], 'Team name'),
+        phases: [],
+        scoreAtStart: { ...score },
+      };
       currentRawLines = [line]; inCA = false; continue;
     }
     if (/^Counter attack$/i.test(line)) { inCA = true; continue; }
@@ -272,7 +385,7 @@ function parseNarrative(narrativeText) {
     if ((m = line.match(/^(.+?) \[([A-Z]+)\] (?:attempted|made) (low|high) \w+(?: (\w+))? pass to (.+?) \[([A-Z]+)\]$/))) {
       currentPhase.passer     = player(m[1], m[2]);
       currentPhase.passHeight = m[3];
-      currentPhase.passType   = m[4] || 'normal';
+      currentPhase.passType   = boundedEntity(m[4] || 'normal', 'Pass type');
       currentPhase.target     = player(m[5], m[6]); continue;
     }
 
@@ -372,7 +485,7 @@ function parseNarrative(narrativeText) {
     if ((m = line.match(/^(.+?) \[([A-Z]+)\] made \w+(?: (\w+))? shot\.$/))) {
       currentPhase.shotTaker = player(m[1], m[2]);
       if (!currentPhase.passer) currentPhase.passer = currentPhase.shotTaker;
-      if (m[3] && m[3] !== 'goal') currentPhase.shotType = m[3]; continue;
+      if (m[3] && m[3] !== 'goal') currentPhase.shotType = boundedEntity(m[3], 'Shot type'); continue;
     }
 
     // Bare "Penalty" marker line preceding the goal attempt — no state to capture here
@@ -386,18 +499,16 @@ function parseNarrative(narrativeText) {
       if (!currentPhase.defender) currentPhase.defender = currentPhase.gkPlayer; continue;
     }
 
-    // GK caught — a controlled save. This genuinely ends the attacking sequence: the
-    // opportunity's next line is always the score bracket / next minute, never a
-    // continuation.
+    // GK caught — a controlled save that genuinely ends the attacking sequence.
     if (/managed to get hold of the ball/.test(line)) { currentPhase.outcome = 'SAVED'; continue; }
 
     // GK fumble/parry — NOT the same as a controlled save: the shot was kept out but the
-    // ball stayed live. Distinct outcome rather than folding into SAVED so a
+    // ball stayed live. Kept as a distinct outcome rather than folding into SAVED so a
     // genuinely controlled save can still cleanly end the opportunity while a fumble does
     // not silently masquerade as one. Whatever follows in the narrative resolves it: an
-    // immediate "GOAL!"/corner still overrides unconditionally (as already happens today),
-    // and FUMBLED is in TERMINAL_OUTCOMES so a recovering player's later "cleared"/"took
-    // control" aftermath text can't quietly relabel the shot itself as merely cleared.
+    // immediate "GOAL!"/corner still overrides unconditionally, and FUMBLED is in
+    // TERMINAL_OUTCOMES so a recovering player's later "cleared"/"took control" aftermath
+    // text can't quietly relabel the shot itself as merely cleared. (Upstream 0.2.6.)
     if (/bounced the ball back|could not handle the ball/.test(line)) { currentPhase.outcome = 'FUMBLED'; continue; }
 
     // Post
@@ -428,10 +539,17 @@ function parseNarrative(narrativeText) {
 // what happened to the loose ball afterward must not downgrade/overwrite it.
 const TERMINAL_OUTCOMES = new Set(['GOAL','SAVED','FUMBLED','POST','MISSED','BLOCKED','SHOT_BLOCKED','FOUL','CORNER','GK_INTERCEPT']);
 
-function player(name, position) { return { name: name.trim(), position }; }
+function player(name, position) {
+  return {
+    name: boundedEntity(name, 'Player name'),
+    position: boundedEntity(position, 'Player position'),
+  };
+}
 function parsePlayerToken(str) {
   const m = str?.trim().match(/^(.+?)\s+\[([A-Z]+)\]$/);
-  return m ? { name: m[1].trim(), position: m[2] } : { name: str?.trim(), position: null };
+  return m
+    ? player(m[1], m[2])
+    : { name: boundedEntity(str, 'Player name'), position: null };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -453,7 +571,7 @@ function parsePlayerToken(str) {
 // FUMBLED (a save the GK didn't control — see the narrative parser above) belongs here
 // alongside SAVED: the attacker did get a shot away and the preceding duel should read
 // as won either way. What happens to the loose ball afterward is a separate concern,
-// captured via blockRecovery below, not something that changes what the shot itself was.
+// captured via blockRecovery, not something that changes what the shot itself was.
 const SHOT_TERMINALS = ['GOAL','SAVED','FUMBLED','POST','MISSED','SHOT_BLOCKED'];
 
 // PB, SP (corner), and FK-with-delivery phases all resolve the same way: a pass into
@@ -685,13 +803,17 @@ function annotateScores(opportunities, scoreByMinute) {
 }
 
 function buildPlayerRegistry(opportunities, tacticalEvents) {
-  const reg = {};
+  // Player names are webpage-controlled and may legitimately be JavaScript
+  // prototype keys ("__proto__", "constructor", and similar). A Map prevents
+  // lookup/setter semantics from corrupting the registry.
+  const reg = new Map();
   const upsert = (p) => {
     if (!p?.name) return;
-    if (!reg[p.name]) reg[p.name] = { team: null, side: null, positions: new Set() };
-    if (p.team  && !reg[p.name].team)  reg[p.name].team  = p.team;
-    if (p.side  && !reg[p.name].side)  reg[p.name].side  = p.side;
-    if (p.position) reg[p.name].positions.add(p.position);
+    if (!reg.has(p.name)) reg.set(p.name, { team: null, side: null, positions: new Set() });
+    const entry = reg.get(p.name);
+    if (p.team && !entry.team) entry.team = p.team;
+    if (p.side && !entry.side) entry.side = p.side;
+    if (p.position) entry.positions.add(p.position);
   };
   const players = (step) => {
     [step.from, step.to, step.attacker, step.defender, step.dribbler,
@@ -705,9 +827,15 @@ function buildPlayerRegistry(opportunities, tacticalEvents) {
     if (ev.type === 'POSITION_CHANGE') upsert({...ev.player,...t});
     if (ev.type === 'TIREDNESS')       upsert({...ev.player,...t});
   }
-  const result = {};
-  for (const [name, d] of Object.entries(reg))
-    result[name] = { team: d.team, side: d.side, positions: [...d.positions].sort() };
+  const result = Object.create(null);
+  for (const [name, d] of reg) {
+    Object.defineProperty(result, name, {
+      value: { team: d.team, side: d.side, positions: [...d.positions].sort() },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
   return result;
 }
 
@@ -723,10 +851,10 @@ function parseMatch(streamText, narrativeText) {
   const { opportunities: narOpps, tacticalEvents, scoreByMinute, finalScore } = narResult;
 
   // Build stream lookup by minute
-  const streamByMinute = {};
+  const streamByMinute = new Map();
   const indexBlock = (block) => {
-    if (!streamByMinute[block.minute]) streamByMinute[block.minute] = [];
-    streamByMinute[block.minute].push(block);
+    if (!streamByMinute.has(block.minute)) streamByMinute.set(block.minute, []);
+    streamByMinute.get(block.minute).push(block);
   };
   for (const b of streamBlocks) indexBlock(b);
 
@@ -734,7 +862,7 @@ function parseMatch(streamText, narrativeText) {
   const teamMap = { H: null, A: null };
   const narrativeTeams = [...new Set(narOpps.map(o => o.team))];
   for (const narOpp of narOpps) {
-    const candidates = (streamByMinute[narOpp.minute] || []);
+    const candidates = streamByMinute.get(narOpp.minute) || [];
     if (candidates.length) {
       const side = candidates[0].attackingSide;
       if (!teamMap[side]) teamMap[side] = narOpp.team;
@@ -754,17 +882,17 @@ function parseMatch(streamText, narrativeText) {
   for (const narOpp of narOpps) narOpp.teamSide = sideOf(narOpp.team);
   for (const ev of tacticalEvents) if (ev.team) ev.teamSide = sideOf(ev.team);
 
-  const blockCursors = {};
+  const blockCursors = new Map();
   const opportunities = [];
 
   for (const narOpp of narOpps) {
     const ss  = streamSide(narOpp.teamSide);
     const key = `${narOpp.minute}|${ss}`;
-    blockCursors[key] = blockCursors[key] || 0;
+    const cursor = blockCursors.get(key) || 0;
 
-    const pool  = (streamByMinute[narOpp.minute] || []).filter(b => b.attackingSide === ss);
-    const block = pool[blockCursors[key]] || null;
-    blockCursors[key]++;
+    const pool = (streamByMinute.get(narOpp.minute) || []).filter(b => b.attackingSide === ss);
+    const block = pool[cursor] || null;
+    blockCursors.set(key, cursor + 1);
 
     // How sure are we this opportunity got paired with the RIGHT stream block? If only
     // one candidate existed for this (minute, side), there was nothing to get wrong. If
@@ -794,7 +922,7 @@ function parseMatch(streamText, narrativeText) {
     // just an aerial duel. Structurally that's an opportunity whose first step is a
     // PB_PASS with no preceding START_PASS/MID_DUEL at all.
     const firstStep = steps[0];
-    const isLongBallSequence = firstStep?.stepType === 'PB_PASS'
+    const isLongBall = firstStep?.stepType === 'PB_PASS'
       && ['LB','RB','LWB','RWB'].includes(firstStep.from?.position);
 
     opportunities.push({
@@ -802,7 +930,7 @@ function parseMatch(streamText, narrativeText) {
       team:            narOpp.team,
       teamSide:        narOpp.teamSide,
       startType:       block?.startType || null,
-      isLongBallSequence,
+      isLongBall,
       isCounterAttack: steps.some(s => s.isCA),
       scoreBefore:     null,
       scoreAfter:      null,
@@ -833,5 +961,5 @@ function parseMatch(streamText, narrativeText) {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { parseMatch, parseStreamTokens, groupStreamBlocks,
-                     parseNarrative, qualityLabel, qv };
+                     parseNarrative, qualityLabel, qv, PARSER_LIMITS, ParserInputError };
 }

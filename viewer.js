@@ -1,31 +1,24 @@
 'use strict';
-
-/**
- * FinalWhistle Match Analyser — viewer
- *
- * Renders the extension's UI from a parsed match (see parser.js): the pitch
- * visualization, opportunity list, match timeline, and the Statistics/Phases/
- * Squad/Narrative/Telemetry tabs. Single file, no build step. Sections below
- * run roughly outside-in — small drawing helpers first, then the top-level
- * render() that wires a scrape result to the whole page, then interaction
- * wiring at the bottom:
- *
- *   COLOURS                     – shared color constants (home/away/goal/etc.)
- *   PITCH GEOMETRY              – SVG coordinate constants for the pitch
- *   STEPS → CHAIN SUMMARY       – adapts parser.js's steps[] into pitch-drawing shape
- *   PITCH OUTLINE / BASE FLOW /
- *   HIGHLIGHT CHAIN / MINI CHAIN – the pitch's SVG layers
- *   PASS SUMMARY / STEP DETAIL /
- *   TACTICAL EVENTS             – opportunity detail panels
- *   MATCH TIMELINE              – the 0–90' marker strip above the opportunity list
- *   OPPORTUNITY LIST RENDERING  – the scrollable list of opportunity rows
- *   STATS PANEL / PHASES / SQUAD – the other tab bodies
- *   MAIN RENDER                 – render(scrape): parse + populate every panel
- *   HOVER / CLICK INTERACTIONS  – preview-on-hover, pin-on-click, timeline sync
- *   TABS / EVENT DELEGATION /
- *   BUTTONS                     – wiring at the bottom of the file
- */
 const $ = id => document.getElementById(id);
+const {
+  CONTRACT_VERSION,
+  STALE_AFTER_MS,
+  escapeHtml,
+  validateScrapeResult,
+  validateWorkerResponse,
+} = FWAnalyserContracts;
+const {
+  getPossessionPaths,
+  escapeXmlText,
+  truncateDisplay,
+  buildExportFilename,
+  PHASE_WINDOWS,
+  computePhaseWindows,
+  buildTimelineMarkers,
+  groupTirednessByPlayer,
+} = FWAnalyserPresentation;
+
+function safeDict() { return Object.create(null); }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // COLOURS
@@ -54,95 +47,95 @@ function tierColor(label) { return QUALITY_COLORS[label] || '#8a9ab0'; }
 // labels) comes from FinalWhistle's own page rather than arbitrary internet content, but
 // team/player names are themselves other managers' free-text choices — a hostile name
 // (or an unlucky one containing "<") reaching innerHTML unescaped is a real HTML/script
-// injection path, not just a theoretical one. Escape every such value before interpolating.
-function escapeHtml(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
+// injection path, not just a theoretical one. escapeHtml comes from contracts.js so the
+// exact primitive is independently tested in Node as well as the local browser fixture.
 const QUALITY_WORD_RE = /\b(legendary|unbelievable|masterful|awesome|brilliant|superb|excellent|good|decent|weak|poor|awful)\b/gi;
 const PLAYER_TOKEN_RE = /([\p{L}.'’\- ]+?) \[([A-Z]+)\]/gu;
+function colorizeQualityText(text) {
+  return escapeHtml(text).replace(
+    QUALITY_WORD_RE,
+    word => `<span style="color:${tierColor(word.toLowerCase())}">${word}</span>`,
+  );
+}
 function colorizeNarrativeLine(line, registry) {
-  let html = escapeHtml(line);
-  html = html.replace(PLAYER_TOKEN_RE, (full, name, pos) => {
+  const text = String(line ?? '');
+  let html = '';
+  let cursor = 0;
+  for (const match of text.matchAll(PLAYER_TOKEN_RE)) {
+    html += colorizeQualityText(text.slice(cursor, match.index));
+    const [full, name, pos] = match;
     const side = registry?.[name.trim()]?.side;
     const col  = side === 'home' ? HC : side === 'away' ? AC : null;
-    return col ? `<span style="color:${col};font-weight:600">${name}</span> [${pos}]` : full;
-  });
-  html = html.replace(QUALITY_WORD_RE, m => `<span style="color:${tierColor(m.toLowerCase())}">${m}</span>`);
+    html += col
+      ? `<span style="color:${col};font-weight:600">${escapeHtml(name)}</span> [${escapeHtml(pos)}]`
+      : escapeHtml(full);
+    cursor = match.index + full.length;
+  }
+  html += colorizeQualityText(text.slice(cursor));
   return html;
 }
 
-// ── Telemetry colorizing ──────────────────────────────────────────────────────
+// ── Telemetry colorizing (adopted from upstream 0.2.6) ────────────────────────
 // Same token shape parser.js's own stream-token regex expects ("34' - A - V_SHOT -
 // (75)") — this is a display-only decorator, not a second parser. It colors the H/A
-// side with the same home/away colors used everywhere else, and the numeric value
-// with the same qualityLabel()/tierColor() tier scale the narrative's quality WORDS
-// already use, appending the tier word so a bare number reads the same way a
-// narrative line already does ("75 superb", not just "75").
+// side with the home/away colors used everywhere else, and the numeric value with the
+// same qualityLabel()/tierColor() tier scale, appending the tier word so a bare number
+// reads the same way a narrative line already does ("75 superb", not just "75").
+// Only rendered after parseMatch succeeded, so the input already passed the parser's
+// size/line budgets; every interpolated fragment is regex-constrained or escaped.
 const TELEMETRY_LINE_RE = /^(\d+)'\s*-\s*([HA])\s*-\s*(\w+)(?:\s*-\s*\((\d+)\))?$/;
 function colorizeTelemetryLine(line) {
-  const m = line.match(TELEMETRY_LINE_RE);
+  const m = String(line ?? '').match(TELEMETRY_LINE_RE);
   if (!m) return escapeHtml(line);
   const [, minute, side, kind, valStr] = m;
   const sideCol = side === 'H' ? HC : AC;
   let valueHtml = '';
   if (valStr != null) {
-    const val   = parseInt(valStr, 10);
-    const label = qualityLabel(val); // from parser.js — same tier scale as everywhere else
-    const col   = tierColor(label);
-    valueHtml = ` - <span style="color:${col};font-weight:600">(${val}</span> ` +
-      `<span style="color:${col};font-style:italic">${label}</span>` +
-      `<span style="color:${col};font-weight:600">)</span>`;
+    const val = Number.parseInt(valStr, 10);
+    let label = null;
+    try { label = qualityLabel(val); } catch { label = null; } // out-of-range value: show plain
+    if (label) {
+      const col = tierColor(label);
+      valueHtml = ` - <span style="color:${col};font-weight:600">(${val}</span> ` +
+        `<span style="color:${col};font-style:italic">${escapeHtml(label)}</span>` +
+        `<span style="color:${col};font-weight:600">)</span>`;
+    } else {
+      valueHtml = ` - (${escapeHtml(valStr)})`;
+    }
   }
-  return `${minute}' - <span style="color:${sideCol};font-weight:700">${side}</span> - ` +
-    `<span style="color:#8fa8c8">${kind}</span>${valueHtml}`;
+  return `${escapeHtml(minute)}' - <span style="color:${sideCol};font-weight:700">${escapeHtml(side)}</span> - ` +
+    `<span style="color:#8fa8c8">${escapeHtml(kind)}</span>${valueHtml}`;
 }
 
 // Wrap the full narrative in one <div class="raw-line" data-opp-idx="N"> per line, so a
 // timeline marker click can locate and scroll to the exact block for that opportunity.
-// Narrative opportunities are consumed by parser.js strictly in file order (narOpps is
-// pushed to match.opportunities in the same order it's encountered), so counting
-// "Opportunity for X." lines here as they're walked gives the same index directly —
-// no need to replicate any of the narrative parser's actual classification logic.
+// Narrative opportunities are consumed by parser.js strictly in file order, so counting
+// "Opportunity for X." lines here as they're walked gives the same index directly.
+// "Minute N" admin runs (tiredness, subs, orders) detach from the previous opportunity
+// so a marker click never highlights unrelated filler; detaching only toggles whether
+// the current run counts — it never resets oppIdx itself. (Upstream 0.2.6 concept.)
 function renderColorizedNarrative(narrativeText, registry) {
-  let oppIdx = -1;     // real match.opportunities index of the last "Opportunity for" line seen
-  let attached = false; // whether the CURRENT line is still inside that opportunity's own content
-  return narrativeText.split('\n').map(line => {
+  let oppIdx = -1;
+  let attached = false;
+  return String(narrativeText ?? '').split('\n').map(line => {
     const trimmed = line.trim();
     if (/^Opportunity for .+\.$/.test(trimmed)) { oppIdx++; attached = true; }
-    // A new "Minute N" line always precedes either the next opportunity or trailing
-    // admin content (tiredness reports, substitutions, order changes) that belongs to
-    // neither the opportunity just finished nor whichever one starts later — parser.js's
-    // own currentOpp stays open across all of that (it only closes on the next
-    // "Opportunity for" line), so without this, clicking an early opportunity's marker
-    // would highlight several unrelated minutes of filler right along with it. Detach
-    // until the next real "Opportunity for" line reattaches — note this only toggles
-    // whether the current run of lines counts, it must never reset oppIdx itself, or the
-    // next opportunity would collide with the one before it instead of advancing past it.
     else if (/^Minute \d+$/.test(trimmed)) attached = false;
     return `<div class="raw-line" data-opp-idx="${attached ? oppIdx : -1}">${colorizeNarrativeLine(line, registry)}</div>`;
   }).join('');
 }
 
-// Same idea for telemetry, which has no per-opportunity marker line — instead, each
-// opportunity's stream block starts at an O_*_START token, and parser.js's parseMatch
-// assigns blocks to narrative opportunities via a per-(minute, side) sequential cursor
-// (first "5' H" block goes to the first minute-5 home opportunity, second to the second,
-// etc.). Mirroring that exact same deterministic rule here — not re-deriving any of the
-// actual phase/value logic, just which line range belongs to which opportunity — keeps
-// the anchors aligned with the real assignment. Home always corresponds to stream side
-// 'H': parser.js derives homeTeam/awayTeam directly from teamMap.H/teamMap.A, so the
-// mapping holds by construction, not by a coincidence this code has to guess at.
+// Same idea for telemetry, which has no per-opportunity marker line — each block starts
+// at an O_*_START token, and parseMatch assigns blocks to opportunities via a
+// per-(minute, side) sequential cursor. Mirroring that exact deterministic rule here
+// keeps the anchors aligned with the real assignment; a line whose own minute drifts
+// from its block's minute (trailing C_* order tokens) detaches, same as the narrative.
 function renderColorizedTelemetry(telemetryText, match) {
-  const lines = telemetryText.split('\n');
+  const lines = String(telemetryText ?? '').split('\n');
   const blocks = [];
   lines.forEach((line, i) => {
     const m = line.trim().match(TELEMETRY_LINE_RE);
-    if (m && m[3].startsWith('O_')) blocks.push({ lineIdx: i, minute: parseInt(m[1], 10), side: m[2] });
+    if (m && m[3].startsWith('O_')) blocks.push({ lineIdx: i, minute: Number.parseInt(m[1], 10), side: m[2] });
   });
   const blockOppIdx = new Array(blocks.length).fill(-1);
   const used = new Array(blocks.length).fill(false);
@@ -155,16 +148,9 @@ function renderColorizedTelemetry(telemetryText, match) {
   return lines.map((line, i) => {
     if (blockPtr + 1 < blocks.length && blocks[blockPtr + 1].lineIdx === i) blockPtr++;
     let oppIdx = blockPtr >= 0 ? blockOppIdx[blockPtr] : -1;
-    // A block's own O_*_START token establishes its minute; every telemetry line already
-    // carries its own minute prefix, so if a later line within the same block drifts to a
-    // different minute (trailing C_* coaching/order tokens reported at a later minute,
-    // absorbed into the block by groupStreamBlocks since they precede the next O_ token)
-    // it no longer belongs to that opportunity's highlighted range — same "detach on
-    // minute change" fix as the narrative panel, just driven by the line's own number
-    // instead of a separate marker line.
     if (oppIdx !== -1) {
       const lm = line.trim().match(TELEMETRY_LINE_RE);
-      if (lm && parseInt(lm[1], 10) !== blocks[blockPtr].minute) oppIdx = -1;
+      if (lm && Number.parseInt(lm[1], 10) !== blocks[blockPtr].minute) oppIdx = -1;
     }
     return `<div class="raw-line" data-opp-idx="${oppIdx}">${colorizeTelemetryLine(line)}</div>`;
   }).join('');
@@ -239,13 +225,9 @@ function nudgedXY(pos, side, neighbours) {
 // ─────────────────────────────────────────────────────────────────────────────
 // STEPS → CHAIN SUMMARY  (adapter from new model to pitch/minichain)
 // ─────────────────────────────────────────────────────────────────────────────
-function stepsToChain(opp) {
-  const steps = opp.steps || [];
-  const isCA  = !!opp.isCounterAttack;
-  // When the opportunity turned into a counter-attack, the CA portion is the actual story —
-  // draw only from CA-flagged steps rather than letting the earlier (now-irrelevant) team's
-  // failed move win by array order, which is what happened before this fix.
-  const pool  = isCA ? steps.filter(s => s.isCA) : steps;
+function summarizePath(path) {
+  const pool = Array.isArray(path?.steps) ? path.steps : [];
+  const isCA = path?.kind === 'counterattack';
   const find  = type => pool.find(s => s.stepType === type);
 
   const startPass = find('START_PASS');
@@ -260,22 +242,26 @@ function stepsToChain(opp) {
   const effectivePb   = pbDuel;
   const effectiveShot = shot || fkShot;
 
-  // A long ball skips the midfield contest entirely (see isLongBallSequence below) — there's no
+  // A long ball skips the midfield contest entirely (see isLongBall below) — there's no
   // real mid duel to have "won", but the ball did legitimately advance past that stage.
-  const isLongBallSequence = !!opp.isLongBallSequence;
-  const midWon = ['POSSESSION','WON'].includes(effectiveMid?.outcome) || isLongBallSequence;
+  const firstStep = pool[0];
+  const isLongBall = firstStep?.stepType === 'PB_PASS'
+    && ['LB','RB','LWB','RWB'].includes(firstStep.from?.position);
+  const midWon = ['POSSESSION','WON'].includes(effectiveMid?.outcome) || isLongBall;
 
   const pbReached  = !!(pbPass || effectivePb || sp);
   const pbAdvanced = pbReached && !['CLEARED','BLOCKED','GK_INTERCEPT','FOUL']
                        .includes(effectivePb?.outcome);
 
   const shotOut = effectiveShot?.outcome;
+  // FUMBLED draws like a save on the pitch (the GK kept it out) — the step badge and
+  // outcome color still distinguish it, and the loose ball's fate is separate data.
   const gkRes   = shotOut === 'GOAL' ? 'goal'
-                : shotOut === 'SAVED' ? 'save'
+                : ['SAVED','FUMBLED'].includes(shotOut) ? 'save'
                 : ['POST','MISSED','SHOT_BLOCKED'].includes(shotOut) ? 'miss' : null;
 
   const isInt = effectivePb?.outcome === 'GK_INTERCEPT'
-             || steps.find(s => s.outcome === 'GK_INTERCEPT');
+             || pool.find(s => s.outcome === 'GK_INTERCEPT');
 
   // A shot taken straight off the midfield duel (no Penalty Box phase at all) — the
   // pitch chain needs to draw this as mid-duel → goal, not gate it behind pbRes==='adv'.
@@ -314,8 +300,16 @@ function stepsToChain(opp) {
     isCA,
     isPenalty: effectiveShot?.isPenalty || false,
     directShot,
-    isLongBallSequence,
+    isLongBall,
   };
+}
+
+// Compact list views retain their established one-chain summary: when a possession
+// includes a counter, the result-bearing counter path is shown. The selected pitch and
+// export views use every path through renderPossessionHighlight() below.
+function stepsToChain(opp) {
+  const paths = getPossessionPaths(opp);
+  return summarizePath(paths.find(path => path.kind === 'counterattack') || paths[0]);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -355,8 +349,29 @@ function renderPitchOutline() {
 // ─────────────────────────────────────────────────────────────────────────────
 // BASE FLOW  — aggregate pass network
 // ─────────────────────────────────────────────────────────────────────────────
+const ARROW_MARKERS = Object.freeze({
+  home: 'fw-arrow-home',
+  away: 'fw-arrow-away',
+  goal: 'fw-arrow-goal',
+  neutral: 'fw-arrow-neutral',
+  intercept: 'fw-arrow-intercept',
+});
+function markerEnd(kind) {
+  const id = ARROW_MARKERS[kind];
+  return id ? ` marker-end="url(#${id})"` : '';
+}
+function renderArrowDefs() {
+  const marker = (id, color) =>
+    `<marker id="${id}" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="10" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto">` +
+      `<path d="M0 0 L10 4 L0 8 Z" fill="${color}"/>` +
+    `</marker>`;
+  return `<defs>${marker(ARROW_MARKERS.home, HC)}${marker(ARROW_MARKERS.away, AC)}` +
+    `${marker(ARROW_MARKERS.goal, GOLD)}${marker(ARROW_MARKERS.neutral, '#9aa5b5')}` +
+    `${marker(ARROW_MARKERS.intercept, '#d4a850')}</defs>`;
+}
+
 function buildBaseFlow(opportunities, side) {
-  const edgeCounts = {}, nodeCounts = {};
+  const edgeCounts = safeDict(), nodeCounts = safeDict();
   const add = (from, to) => {
     if (!from || !to || from === to) return;
     const k = `${from}|${to}`;
@@ -365,35 +380,32 @@ function buildBaseFlow(opportunities, side) {
     nodeCounts[to]   = (nodeCounts[to]||0)+1;
   };
   opportunities.forEach(opp => {
-    const chainSide = opp.isCounterAttack ? (opp.teamSide === 'home' ? 'away' : 'home') : opp.teamSide;
-    if (chainSide !== side) return;
-    const c = stepsToChain(opp);
-    if (c.sP && c.mP)                   add(c.sP, c.mP);
-    if (c.midOut === 'advanced' && c.rP) add(c.mP||c.pbP, c.rP);
-    if (c.pbRes === 'adv' && c.shP && c.shP !== c.rP) add(c.rP, c.shP);
-    if (c.gkRes === 'goal' && c.shP)    add(c.shP, 'GOAL');
+    getPossessionPaths(opp).forEach(path => {
+      if (path.side !== side) return;
+      const c = summarizePath(path);
+      if (c.sP && c.mP) add(c.sP, c.mP);
+      const canEnterBox = c.midOut === 'advanced' || (!c.sP && !c.mP);
+      if (canEnterBox && c.rP) add(c.mP||c.pbP, c.rP);
+      if (c.pbRes === 'adv' && c.shP && c.shP !== c.rP) add(c.rP, c.shP);
+      if (c.gkRes === 'goal' && c.shP)     add(c.shP, 'GOAL');
+    });
   });
   return { edgeCounts, nodeCounts };
 }
 
 const NODE_R = 9; // position nodes are all the same size — only edge width encodes frequency
 
-// A small filled triangle pointing along the from→to direction, tipped just outside the
-// target node so it isn't hidden underneath it (nodes paint on top of edges below). The
-// aggregate flow's edgeCounts keys are already directional ("${from}|${to}"), but a plain
-// line between two nodes doesn't show which way the ball actually moved — this does.
-// backoff is how far back from (tx,ty) the tip sits — callers whose (tx,ty) is a node's
-// *center* (the aggregate base-flow edges below) pass the node's radius plus a small gap;
-// callers whose (tx,ty) is already a point on the node's boundary (gLine, further down —
-// its endpoints are pre-offset via edgePt) just need a couple of units of clearance.
-function arrowHead(fx, fy, tx, ty, col, opacity, backoff = 0) {
-  const dx = tx - fx, dy = ty - fy, d = Math.hypot(dx, dy) || 1;
-  const ux = dx / d, uy = dy / d;
-  const size = 6;
-  const tipX = tx - ux * backoff, tipY = ty - uy * backoff;
-  const baseX = tipX - ux * size, baseY = tipY - uy * size;
-  const perpX = -uy * size * 0.55, perpY = ux * size * 0.55;
-  return `<polygon points="${tipX},${tipY} ${baseX + perpX},${baseY + perpY} ${baseX - perpX},${baseY - perpY}" fill="${col}" opacity="${opacity}"/>`;
+function insetSegment(from, to, startInset = 0, endInset = 0) {
+  const dx = to.x - from.x, dy = to.y - from.y;
+  const distance = Math.hypot(dx, dy);
+  if (!Number.isFinite(distance) || distance <= startInset + endInset + 1) {
+    return { from, to };
+  }
+  const ux = dx / distance, uy = dy / distance;
+  return {
+    from: { x: from.x + ux * startInset, y: from.y + uy * startInset },
+    to: { x: to.x - ux * endInset, y: to.y - uy * endInset },
+  };
 }
 
 function renderBaseFlow(edgeCounts, nodeCounts, side) {
@@ -409,9 +421,9 @@ function renderBaseFlow(edgeCounts, nodeCounts, side) {
     const fp = pXY(from, side), tp = pXY(to, side);
     const mx = (fp.x+tp.x)/2, my = (fp.y+tp.y)/2;
     const w  = lw(count);
-    s.push(`<line x1="${fp.x}" y1="${fp.y}" x2="${tp.x}" y2="${tp.y}" stroke="${col}" stroke-width="${w+4}" opacity=".05" stroke-linecap="round"/>`);
-    s.push(`<line x1="${fp.x}" y1="${fp.y}" x2="${tp.x}" y2="${tp.y}" stroke="${col}" stroke-width="${w}" opacity=".3" stroke-linecap="round"/>`);
-    s.push(arrowHead(fp.x, fp.y, tp.x, tp.y, col, .65, NODE_R + 2));
+    const edge = insetSegment(fp, tp, NODE_R + 1, NODE_R + 7);
+    s.push(`<line x1="${edge.from.x}" y1="${edge.from.y}" x2="${edge.to.x}" y2="${edge.to.y}" stroke="${col}" stroke-width="${w+4}" opacity=".05" stroke-linecap="round"/>`);
+    s.push(`<line x1="${edge.from.x}" y1="${edge.from.y}" x2="${edge.to.x}" y2="${edge.to.y}" stroke="${col}" stroke-width="${w}" opacity=".3" stroke-linecap="round"${markerEnd(side)}/>`);
     s.push(`<rect x="${mx-9}" y="${my-6}" width="18" height="12" rx="2" fill="#030a14" opacity=".8"/>`);
     s.push(`<text x="${mx}" y="${my}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="9" font-family="monospace" opacity=".65">${count}</text>`);
   });
@@ -422,8 +434,8 @@ function renderBaseFlow(edgeCounts, nodeCounts, side) {
     const [shPos] = goalEdge[0].split('|');
     const sp = pXY(shPos, side);
     const gy = side === 'home' ? PY.goal : AY.goal;
-    s.push(`<line x1="${sp.x}" y1="${sp.y}" x2="${MX}" y2="${gy}" stroke="${GOLD}" stroke-width="${lw(goalEdge[1])+1}" opacity=".5" stroke-linecap="round"/>`);
-    s.push(arrowHead(sp.x, sp.y, MX, gy, GOLD, .75, 14));
+    const edge = insetSegment(sp, { x:MX, y:gy }, NODE_R + 1, 17);
+    s.push(`<line x1="${edge.from.x}" y1="${edge.from.y}" x2="${edge.to.x}" y2="${edge.to.y}" stroke="${GOLD}" stroke-width="${lw(goalEdge[1])+1}" opacity=".5" stroke-linecap="round"${markerEnd('goal')}/>`);
     s.push(`<circle cx="${MX}" cy="${gy}" r="12" fill="${GOLD}" opacity=".2"/>`);
     s.push(`<circle cx="${MX}" cy="${gy}" r="5"  fill="${GOLD}" opacity=".7"/>`);
     s.push(`<text x="${MX}" y="${gy}" text-anchor="middle" dominant-baseline="central" font-size="9" fill="#030a14" font-weight="bold">${goalEdge[1]}</text>`);
@@ -434,7 +446,7 @@ function renderBaseFlow(edgeCounts, nodeCounts, side) {
     const {x, y} = pXY(pos, side);
     s.push(`<circle cx="${x}" cy="${y}" r="${NODE_R+2}" fill="${col}" opacity=".08"/>`);
     s.push(`<circle cx="${x}" cy="${y}" r="${NODE_R}" fill="#060d18" stroke="${col}" stroke-width="1.5" opacity=".8"/>`);
-    s.push(`<text x="${x}" y="${y}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="8" font-family="monospace" opacity=".9">${pos}</text>`);
+    s.push(`<text x="${x}" y="${y}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="8" font-family="monospace" opacity=".9">${escapeHtml(pos)}</text>`);
   });
 
   return s.join('');
@@ -456,21 +468,16 @@ function qLabel(n) {
   return Q_ABBR[qualityLabel(n)] || '';
 }
 
-function gLine(x1,y1,x2,y2,col,label,pct=.5,dashed=false) {
+function gLine(x1,y1,x2,y2,col,label,pct=.5,dashed=false,markerKind=null) {
   const mx=x1+(x2-x1)*pct, my=y1+(y2-y1)*pct;
   const dash = dashed ? ' stroke-dasharray="5,4"' : '';
   const s = [
     `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${col}" stroke-width="3.5" opacity=".12" stroke-linecap="round"${dash}/>`,
-    `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${col}" stroke-width="1.5" opacity=".85" stroke-linecap="round"${dash}/>`,
-    // Every gLine call already terminates at a point on the destination node's own
-    // boundary circle (callers pre-offset via edgePt), so this only needs a couple of
-    // units of backoff for clearance, not a full node-radius one — shows which way the
-    // ball actually moved through this stage of the chain (pass, interception, shot, ...).
-    arrowHead(x1, y1, x2, y2, col, .85, 2),
+    `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${col}" stroke-width="1.5" opacity=".85" stroke-linecap="round"${dash}${markerEnd(markerKind)}/>`,
   ];
   if (label) s.push(
     `<rect x="${mx-14}" y="${my-7}" width="28" height="14" rx="2" fill="#030a14" opacity=".9"/>`,
-    `<text x="${mx}" y="${my}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="9" font-family="monospace" opacity=".9">${label}</text>`
+    `<text x="${mx}" y="${my}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="9" font-family="monospace" opacity=".9">${escapeHtml(label)}</text>`
   );
   return s.join('');
 }
@@ -478,7 +485,7 @@ function gLine(x1,y1,x2,y2,col,label,pct=.5,dashed=false) {
 function playerNode(x,y,pos,col,outline=false) {
   return [
     `<circle cx="${x}" cy="${y}" r="12" fill="#060d18" stroke="${col}" stroke-width="${outline?2:1.5}" opacity="${outline?1:.8}"/>`,
-    `<text x="${x}" y="${y}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="8" font-family="monospace" font-weight="bold">${pos||'?'}</text>`,
+    `<text x="${x}" y="${y}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="8" font-family="monospace" font-weight="bold">${escapeHtml(pos||'?')}</text>`,
   ].join('');
 }
 
@@ -492,27 +499,33 @@ function duelNode(x,y,atkCol,defCol,outcome,atkPos,defPos) {
     `<circle cx="${x}" cy="${y}" r="13" fill="#060d18" stroke="${ring}" stroke-width="2" opacity=".9"/>`,
     `<path d="M${x} ${y-13} A13 13 0 0 1 ${x} ${y+13}" fill="${atkCol}" opacity=".25"/>`,
     `<path d="M${x} ${y-13} A13 13 0 0 0 ${x} ${y+13}" fill="${defCol}" opacity=".25"/>`,
-    `<text x="${x-6}" y="${y}" text-anchor="middle" dominant-baseline="central" fill="${atkCol}" font-size="7" font-family="monospace" font-weight="bold">${atkPos||'?'}</text>`,
-    `<text x="${x+6}" y="${y}" text-anchor="middle" dominant-baseline="central" fill="${defCol}" font-size="7" font-family="monospace" font-weight="bold">${defPos||'?'}</text>`,
+    `<text x="${x-6}" y="${y}" text-anchor="middle" dominant-baseline="central" fill="${atkCol}" font-size="7" font-family="monospace" font-weight="bold">${escapeHtml(atkPos||'?')}</text>`,
+    `<text x="${x+6}" y="${y}" text-anchor="middle" dominant-baseline="central" fill="${defCol}" font-size="7" font-family="monospace" font-weight="bold">${escapeHtml(defPos||'?')}</text>`,
   ].join('');
 }
 
-function renderHighlightChain(opp) {
-  const c      = stepsToChain(opp);
-  // During a counter-attack the team crediting the opportunity is the one that just got
-  // countered — the side actually attacking (and whose colour/goal-direction applies) flips.
-  const side   = c.isCA ? (opp.teamSide === 'home' ? 'away' : 'home') : opp.teamSide;
+function renderHighlightChain(path, paired = false) {
+  const c      = summarizePath(path);
+  const side   = path.side;
   const col    = side === 'home' ? HC : AC;
   const defCol = side === 'home' ? AC : HC;
   const Y      = side === 'home' ? PY : AY;
   const s      = [];
+  const kind   = path.kind === 'counterattack' ? 'counterattack' : 'primary';
+  // Put the two attacking paths on visibly separate rails. The shift is deliberately
+  // presentation-only: vertical direction and sequence remain unchanged, and no invented
+  // turnover point connects them.
+  const offset = paired ? (side === 'home' ? -22 : 22) : 0;
+  const wrap   = () => `<g data-path="${kind}" data-side="${side}" transform="translate(${offset} 0)" opacity="1">${s.join('')}</g>`;
 
-  if (!c.sP && !c.mP && !c.isLongBallSequence) return '';
+  if (!c.sP && !c.mP && !c.pbP && !c.rP && !c.shP && !c.isLongBall) return '';
 
-  if (c.isCA) {
+  if (paired || c.isCA) {
     const bx = side === 'home' ? VX.left - 8 : OVX.right + 8;
-    s.push(`<rect x="${bx-15}" y="${Y.start-9}" width="30" height="18" rx="3" fill="#030a14" opacity=".92" stroke="${col}" stroke-width="1"/>`);
-    s.push(`<text x="${bx}" y="${Y.start}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="9" font-family="monospace" font-weight="bold" letter-spacing="1">CA</text>`);
+    const label = c.isCA ? 'CA' : 'START';
+    const width = c.isCA ? 30 : 42;
+    s.push(`<rect x="${bx-width/2}" y="${Y.start-9}" width="${width}" height="18" rx="3" fill="#030a14" opacity=".92" stroke="${col}" stroke-width="1"/>`);
+    s.push(`<text x="${bx}" y="${Y.start}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="9" font-family="monospace" font-weight="bold" letter-spacing="1">${label}</text>`);
   }
 
   const DR = 14; // duel node radius for edge offsets
@@ -523,7 +536,11 @@ function renderHighlightChain(opp) {
   }
 
   let mxy;
-  if (c.isLongBallSequence) {
+  const pbOnly = !c.sP && !c.mP && !!(c.pbP || c.rP);
+  const shotOnly = !c.sP && !c.mP && !c.pbP && !c.rP && !!c.shP;
+  if (shotOnly) {
+    mxy = pXY(c.shP, side);
+  } else if (c.isLongBall || pbOnly) {
     // A long ball skips the midfield stage entirely (LB/RB delivers straight into the
     // box) — there's no start pass or mid duel to draw, just the passer, who becomes
     // the hub the PB stage below connects from.
@@ -536,7 +553,7 @@ function renderHighlightChain(opp) {
     // ── Start pass line ─────────────────────────────────────────────────────────
     const sDep = edgePt(sxy, mxy, 12);
     const mArr = edgePt(mxy, sxy, DR);
-    s.push(gLine(sDep.x, sDep.y, mArr.x, mArr.y, col, c.sQ ? qLabel(c.sQ) : null, .5, c.isCA));
+    s.push(gLine(sDep.x, sDep.y, mArr.x, mArr.y, col, c.sQ ? qLabel(c.sQ) : null, .5, c.isCA, side));
     if (c.sPassH === 'High') {
       const mx=sDep.x+(mArr.x-sDep.x)*.65, my=sDep.y+(mArr.y-sDep.y)*.65;
       s.push(`<rect x="${mx-11}" y="${my-7}" width="22" height="14" rx="2" fill="#030a14" opacity=".9"/>`);
@@ -550,14 +567,14 @@ function renderHighlightChain(opp) {
     s.push(duelNode(mxy.x, mxy.y, col, defCol, c.midOut, c.mP, c.mDefP));
 
     if (c.midOut !== 'advanced') {
-      return `<g opacity="1">${s.join('')}</g>`;
+      return wrap();
     }
   }
 
   // A long shot taken straight off the midfield duel has no Penalty Box phase at all —
   // skip the PB pass/duel drawing and go straight from the mid duel to the shot.
   let rxy;
-  if (c.directShot) {
+  if (shotOnly || c.directShot) {
     rxy = mxy;
   } else {
     // ── PB pass ───────────────────────────────────────────────────────────────
@@ -566,7 +583,7 @@ function renderHighlightChain(opp) {
 
     const pbDep = edgePt(pbPasser, rxy, DR);
     const pbArr = edgePt(rxy, pbPasser, DR);
-    s.push(gLine(pbDep.x, pbDep.y, pbArr.x, pbArr.y, col, c.pbQ ? qLabel(c.pbQ) : null, .5, c.isCA));
+    s.push(gLine(pbDep.x, pbDep.y, pbArr.x, pbArr.y, col, c.pbQ ? qLabel(c.pbQ) : null, .5, c.isCA, side));
     if (c.pbPassH === 'High') {
       const mx=pbDep.x+(pbArr.x-pbDep.x)*.65, my=pbDep.y+(pbArr.y-pbDep.y)*.65;
       s.push(`<rect x="${mx-11}" y="${my-7}" width="22" height="14" rx="2" fill="#030a14" opacity=".9"/>`);
@@ -577,7 +594,7 @@ function renderHighlightChain(opp) {
     if (c.pbOut === 'int') {
       const intY = side === 'home' ? O_GK : P_GK;
       const ixy  = { x:MX, y:intY };
-      s.push(gLine(pbArr.x, pbArr.y, ixy.x, ixy.y, '#d4a850', 'int'));
+      s.push(gLine(pbArr.x, pbArr.y, ixy.x, ixy.y, '#d4a850', 'int', .5, c.isCA, 'intercept'));
       s.push(`<circle cx="${ixy.x}" cy="${ixy.y}" r="10" fill="#d4a850" opacity=".3"/>`);
       s.push(`<text x="${ixy.x}" y="${ixy.y}" text-anchor="middle" dominant-baseline="central" fill="#d4a850" font-size="9" font-family="monospace" font-weight="bold">GK</text>`);
     } else {
@@ -585,7 +602,7 @@ function renderHighlightChain(opp) {
     }
 
     if (c.pbRes !== 'adv') {
-      return `<g opacity="1">${s.join('')}</g>`;
+      return wrap();
     }
   }
 
@@ -602,7 +619,7 @@ function renderHighlightChain(opp) {
   if (c.isPenalty) {
     // Dashed connector from the box duel (where the foul happened) to the penalty spot —
     // this is a restart, not continuous play, same visual language as the CA dashing.
-    s.push(gLine(rxy.x, rxy.y, shxy.x, shxy.y, '#d4a850', null, .5, true));
+    s.push(gLine(rxy.x, rxy.y, shxy.x, shxy.y, '#d4a850', null, .5, true, 'intercept'));
     s.push(`<circle cx="${shxy.x}" cy="${shxy.y}" r="9" fill="none" stroke="${shCol}" stroke-width="1.5" opacity=".6"/>`);
     s.push(`<circle cx="${shxy.x}" cy="${shxy.y}" r="2.5" fill="${shCol}" opacity=".9"/>`);
     s.push(`<rect x="${shxy.x-13}" y="${shxy.y+12}" width="26" height="13" rx="2" fill="#030a14" opacity=".9"/>`);
@@ -610,8 +627,11 @@ function renderHighlightChain(opp) {
   }
 
   const shDep = edgePt(shxy, gkxy, DR);
-  s.push(gLine(shDep.x, shDep.y, gkxy.x, gkxy.y, shCol,
-    c.shotQ ? qLabel(c.shotQ) : null, .5, c.isCA));
+  const shArr = edgePt(gkxy, shxy, 17);
+  const shotMarker = c.gkRes === 'goal' ? 'goal'
+    : ['save','miss'].includes(c.gkRes) ? 'neutral' : side;
+  s.push(gLine(shDep.x, shDep.y, shArr.x, shArr.y, shCol,
+    c.shotQ ? qLabel(c.shotQ) : null, .5, c.isCA, shotMarker));
 
   // GK node
   if (c.gkRes === 'goal') {
@@ -622,7 +642,13 @@ function renderHighlightChain(opp) {
     s.push(`<text x="${gkxy.x}" y="${gkxy.y}" text-anchor="middle" dominant-baseline="central" fill="${shCol}" font-size="8" font-family="monospace" font-weight="bold">GK</text>`);
   }
 
-  return `<g opacity="1">${s.join('')}</g>`;
+  return wrap();
+}
+
+function renderPossessionHighlight(opp) {
+  const paths = getPossessionPaths(opp);
+  const paired = paths.length > 1;
+  return paths.map(path => renderHighlightChain(path, paired)).join('');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -664,43 +690,44 @@ function renderMiniChain(opp) {
 // ─────────────────────────────────────────────────────────────────────────────
 function buildPassSummary(opp) {
   if (!opp) return '';
-  const c    = stepsToChain(opp);
-  const col  = opp.teamSide === 'home' ? HC : AC;
-  const team = opp.teamSide === 'home' ? _match?.meta?.homeTeam : _match?.meta?.awayTeam;
   const qColor = q => tierColor(qualityLabel(q)); // qualityLabel() comes from parser.js
 
   const nameTag = (name, pos) => name
     ? `${escapeHtml(name.split(' ').pop())} <span class="ps-pos">[${escapeHtml(pos)||'?'}]</span>`
     : escapeHtml(pos)||'?';
 
-  const rows = [];
-  if (c.sP && c.mP) rows.push({
-    from: nameTag(c.sName, c.sP), to: nameTag(c.mName, c.mP), type:'Start', q: c.sQ
-  });
-  if (c.pbP && c.rP) rows.push({
-    from: nameTag(c.pbName, c.pbP), to: nameTag(c.rName, c.rP),
-    type: c.isLongBallSequence ? 'Long Ball' : 'Mid Action', q: c.pbQ
-  });
-
-  if (!rows.length) return '';
   let html = `<div class="ps-title"><span>Chain detail</span></div>`;
-  html += `<div class="ps-team" style="color:${col};border-color:${col}44">${escapeHtml(team)}</div>`;
-  rows.forEach(r => {
-    const qc = r.q ? qColor(r.q) : '#8a9ab0';
-    html += `<div class="ps-row">
-      <span class="ps-route" style="color:${col}">${r.from} → ${r.to}</span>
-      <span style="font-size:11px;color:#8a9ab0">${r.type}</span>
-      ${r.q ? `<span class="ps-q" style="color:${qc}">${r.q}</span>` : ''}
-    </div>`;
+  let totalRows = 0;
+  getPossessionPaths(opp).forEach(path => {
+    const c = summarizePath(path);
+    const col = path.side === 'home' ? HC : AC;
+    const team = path.side === 'home' ? _match?.meta?.homeTeam : _match?.meta?.awayTeam;
+    const rows = [];
+    if (c.sP && c.mP) rows.push({
+      from: nameTag(c.sName, c.sP), to: nameTag(c.mName, c.mP), type:'Start', q: c.sQ,
+    });
+    if (c.pbP && c.rP) rows.push({
+      from: nameTag(c.pbName, c.pbP), to: nameTag(c.rName, c.rP),
+      type: c.isLongBall ? 'Long Ball' : 'Mid Action', q: c.pbQ,
+    });
+    if (c.shotQ) rows.push({
+      from: nameTag(c.shName, c.shP), to: nameTag(c.gkName, 'GK'),
+      type: c.directShot ? 'Mid Action' : 'PB Action', q: c.shotQ,
+    });
+    if (!rows.length) return;
+    totalRows += rows.length;
+    const label = path.kind === 'counterattack' ? 'Counter path' : 'Starting path';
+    html += `<div class="ps-team" style="color:${col};border-color:${col}44">${escapeHtml(label)} · ${escapeHtml(team || path.side)}</div>`;
+    rows.forEach(r => {
+      const qc = r.q ? qColor(r.q) : '#8a9ab0';
+      html += `<div class="ps-row">
+        <span class="ps-route" style="color:${col}">${r.from} → ${r.to}</span>
+        <span style="font-size:11px;color:#8a9ab0">${r.type}</span>
+        ${r.q ? `<span class="ps-q" style="color:${qc}">${escapeHtml(r.q)}</span>` : ''}
+      </div>`;
+    });
   });
-  if (c.shotQ) {
-    html += `<div class="ps-row">
-      <span class="ps-route" style="color:${col}">${nameTag(c.shName, c.shP)} → ${nameTag(c.gkName, 'GK')}</span>
-      <span style="font-size:11px;color:#8a9ab0">${c.directShot ? 'Mid Action' : 'PB Action'}</span>
-      <span class="ps-q" style="color:${qColor(c.shotQ)}">${c.shotQ}</span>
-    </div>`;
-  }
-  return html;
+  return totalRows ? html : '';
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -741,19 +768,13 @@ function lv(label, qvObj) {
   // 1), so it must be treated as present — only null/undefined means "no value here".
   if (qvObj?.value == null) return null;
   const color = tierColor(qvObj.label);
-  return `<span class="val-item"><span class="val-lbl">${label}:</span><span class="val-num" style="color:${color}">${qvObj.value}</span><span class="val-word">${qvObj.label||''}</span></span>`;
+  return `<span class="val-item"><span class="val-lbl">${escapeHtml(label)}:</span><span class="val-num" style="color:${color}">${escapeHtml(qvObj.value)}</span><span class="val-word">${escapeHtml(qvObj.label||'')}</span></span>`;
 }
 // ── Player status (injury/tiredness) ─────────────────────────────────────────────────
 // Resolved from tacticalEvents at render time: walk events up to a given minute, tracking
-// the most recent injury/tiredness onset per player.
-//
-// HALF_TIME clears only the reported TIREDNESS, not injuries. FinalWhistle gives a
-// Constitution recovery at the break (+0.44 CO per first-half minute played, capped at
-// +20), which this extension has no way to reconstruct (it doesn't track hidden CO
-// state) — so rather than guess at a second-half fatigue number, a first-half tiredness
-// report simply isn't carried forward. An injury is a different kind of state entirely:
-// FinalWhistle injuries persist across half time (they don't heal at the break), so
-// clearing them here would misreport a still-injured player as fit.
+// the most recent injury/tiredness onset per player. HALF_TIME clears tiredness (the
+// break resets fitness reporting) but an injury persists across it — a knock does not
+// heal at half-time. (Injury persistence adopted from upstream 0.2.6.)
 // nm() calls this for every player shown in the step table — a step with two players
 // (most of them) calls it twice, so a match with many opportunities repeats the same
 // from-the-start walk over tacticalEvents dozens of times over. Cache by player+minute;
@@ -777,17 +798,14 @@ function playerStatusAt(events, playerName, minute) {
   return result;
 }
 // Numeric penalties are the manual's stated fixed values (Tiredness: 5%/20% skill
-// penalty at the tired/very-tired thresholds; Light Injury is -1 to all skills and
-// -10% to CO) — the manual doesn't give an exact per-minute accumulation formula for
-// tiredness in between, so this shows the two documented thresholds rather than
-// inventing an interpolated number. UNKNOWN (an injury description the parser doesn't
-// recognize as either "light" or "severe") intentionally shows no numeric penalty —
-// only LIGHT's effect is actually documented, so guessing a number for an unrecognized
-// tier would be less honest than just flagging that the player is injured.
+// penalty at the tired/very-tired thresholds; Injuries: light injury is -1 to all
+// skills and -10% to CO) — the manual doesn't give an exact per-minute accumulation
+// formula for tiredness in between, so this shows the two documented thresholds rather
+// than inventing an interpolated number.
 function statusDetail(injury, tiredness) {
   if (injury === 'SEVERE')        return ' 🚑';
   if (injury === 'LIGHT')         return ' 🩹<span class="p-status-pct">-1/-10%CO</span>';
-  if (injury === 'UNKNOWN')       return ' 🩹';
+  if (injury === 'UNKNOWN')       return ' 🩹'; // unrecognized qualifier — no invented numeric penalty
   if (tiredness === 'VERY_TIRED') return ' 😴<span class="p-status-pct">-20%</span>';
   if (tiredness === 'TIRED')      return ' 🫩<span class="p-status-pct">-5%</span>';
   return '';
@@ -820,7 +838,7 @@ function renderStepDetail(opp) {
         vals = [
           lv('Pass', v.pass),
           s.passHeight==='high' ? '<span class="flag-hi">high</span>' : null,
-          (s.passType && s.passType!=='normal') ? `<span class="flag-pt">${s.passType}</span>` : null,
+          (s.passType && s.passType!=='normal') ? `<span class="flag-pt">${escapeHtml(s.passType)}</span>` : null,
         ].filter(Boolean).join(' ');
         break;
       case 'MID_DUEL': case 'PB_DUEL': case 'SP_DUEL': case 'FK_DUEL':
@@ -846,7 +864,7 @@ function renderStepDetail(opp) {
         vals = [
           // These describe the shot itself (type/angle/situation), so they come before
           // Sh/Sa — trailing after Sa read as if they described the save instead.
-          (s.shotType && s.shotType !== 'goal') ? `<span class="flag-pt">${s.shotType}</span>` : null,
+          (s.shotType && s.shotType !== 'goal') ? `<span class="flag-pt">${escapeHtml(s.shotType)}</span>` : null,
           s.shotAngle  ? '<span class="flag-warn">weak angle</span>' : null,
           s.oneOnOne   ? '<span class="flag-warn">1v1</span>'        : null,
           s.isLongShot ? '<span class="flag-pt">long</span>'         : null,
@@ -857,10 +875,10 @@ function renderStepDetail(opp) {
     }
 
     return `<tr class="step-tr${caCls}">
-      <td><span class="stype ${cls}">${lbl}</span></td>
+      <td><span class="stype ${cls}">${escapeHtml(lbl)}</span></td>
       <td style="padding-left:6px">${players}</td>
       <td style="padding-left:8px">${vals}</td>
-      <td style="text-align:right;white-space:nowrap">${ol?`<span class="out-badge ${oc}">${ol}</span>`:''}</td>
+      <td style="text-align:right;white-space:nowrap">${ol?`<span class="out-badge ${oc}">${escapeHtml(ol)}</span>`:''}</td>
     </tr>`;
   });
   return `<table class="step-table">${rows.join('')}</table>`;
@@ -962,24 +980,18 @@ function buildTimeline(match) {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MATCH TIMELINE  — horizontal 0-90' summary above the opportunity list
+// (adopted from upstream 0.2.6, rebuilt on our pin/hover model + accessibility)
 // ─────────────────────────────────────────────────────────────────────────────
 const TL_W = 1000, TL_H = 60, TL_PAD = 16, TL_AXIS_Y = 30;
-// FinalWhistle's narrative only ever emits a plain integer minute ("Minute 34") — parser.js
-// has no stoppage-time token (e.g. "45+2") anywhere in its output, opp.minute is always a
-// bare int. There's nothing to place near the end of a half beyond the clamp below; if the
-// parser ever starts exposing stoppage minutes, this is the one spot that would need to change.
-function tlClampMinute(m) { return Math.max(0, Math.min(90, m ?? 0)); }
-function tlX(minute) { return TL_PAD + (tlClampMinute(minute) / 90) * (TL_W - TL_PAD * 2); }
-
-const TL_SET_PIECE_STEPS = new Set(['SP_PASS', 'SP_DUEL', 'FK_PASS', 'FK_DUEL', 'FK_SHOT']);
-function isSetPieceOpp(opp) {
-  return opp.steps.some(s => s.isPenalty || TL_SET_PIECE_STEPS.has(s.stepType));
-}
+// FinalWhistle's narrative only ever emits a plain integer minute — the parser has no
+// stoppage-time token, so markers clamp into 0-90 (see presentation.clampMinute). If the
+// parser ever starts exposing stoppage minutes, the clamp is the one spot to revisit.
+function tlX(fraction) { return TL_PAD + fraction * (TL_W - TL_PAD * 2); }
 
 // Half-time score, read straight off already-annotated opportunities (opp.scoreAfter is
-// the running score computed by parser.js's annotateScores) — not re-derived from raw
-// narrative. Only shown once a HALF_TIME tactical event has actually been seen, so a match
-// that hasn't reached the break yet doesn't get a premature/misleading score label.
+// the running score from annotateScores) — not re-derived from raw narrative. Only shown
+// once a HALF_TIME tactical event has actually been seen, so a match that hasn't reached
+// the break doesn't get a premature/misleading score label.
 function htScoreLabel(match) {
   const hadHalfTime = (match.tacticalEvents || []).some(ev => ev.type === 'HALF_TIME');
   if (!hadHalfTime) return null;
@@ -988,44 +1000,49 @@ function htScoreLabel(match) {
   return score ? `HT ${score.home}–${score.away}` : null;
 }
 
-// Multiple opportunities can land within a few minutes (or the same minute) of each other —
-// stagger their Y position in small deterministic steps so markers stay individually
-// clickable instead of stacking exactly on top of one another. This is simple proximity
-// clustering by X order, not real collision detection: whenever the gap to the previous
-// marker is smaller than one lane-width, it's treated as part of the same cluster and
-// pushed to the next stagger lane (alternating above/below the axis).
-const TL_LANE_GAP = 20;  // min X gap (svg units) before two markers are considered stacked
-const TL_LANE_STEP = 7;  // vertical offset per stagger lane
-function tlAssignLanes(markers) {
+// Multiple opportunities can land within a few minutes (or the same minute) of each
+// other — stagger their Y position in small deterministic steps so markers stay
+// individually clickable instead of stacking exactly on top of one another. Simple
+// proximity clustering by X order, alternating above/below the axis.
+function tlAssignLanes(markers, axisY, laneGap, laneStep) {
   const sorted = [...markers].sort((a, b) => a.x - b.x);
   let clusterX = -Infinity, lane = 0;
   sorted.forEach(m => {
-    lane = (m.x - clusterX > TL_LANE_GAP) ? 0 : lane + 1;
+    lane = (m.x - clusterX > laneGap) ? 0 : lane + 1;
     clusterX = m.x;
-    m.y = TL_AXIS_Y + (lane === 0 ? 0 : (lane % 2 === 1 ? 1 : -1) * Math.ceil(lane / 2) * TL_LANE_STEP);
+    m.y = axisY + (lane === 0 ? 0 : (lane % 2 === 1 ? 1 : -1) * Math.ceil(lane / 2) * laneStep);
   });
   return markers;
 }
 
-function renderMatchTimeline(match) {
-  const markers = (match.opportunities || [])
-    .map((opp, idx) => ({ opp, idx }))
-    .filter(({ opp }) => _teamFilter === 'both' || opp.teamSide === _teamFilter)
-    .map(({ opp, idx }) => ({
-      opp, idx, x: tlX(opp.minute),
-      col: opp.teamSide === 'home' ? HC : AC,
-      r: opp.hasGoal ? 7 : opp.hasShot ? 4 : 3,
-      setPiece: isSetPieceOpp(opp),
-    }));
-  tlAssignLanes(markers);
+function timelineMarkerGeometry(width, pad) {
+  if (!_match?.opportunities?.length) return [];
+  const usable = width - pad * 2;
+  return buildTimelineMarkers(_match.opportunities, _teamFilter).map(marker => ({
+    ...marker,
+    x: pad + marker.fraction * usable,
+    col: marker.teamSide === 'home' ? HC : AC,
+    r: marker.hasGoal ? 7 : marker.hasShot ? 4 : 3,
+  }));
+}
 
+function timelineMarkerTip(marker) {
+  const opp = _match?.opportunities?.[marker.idx];
+  const outLbl = (OUT_LBL[opp?.finalOutcome] || opp?.finalOutcome || '').toUpperCase();
+  const teamName = marker.teamSide === 'home'
+    ? (_match?.meta?.homeTeam || 'Home') : (_match?.meta?.awayTeam || 'Away');
+  return `${marker.minute}' · ${truncateDisplay(teamName, 40)} · ${outLbl}`;
+}
+
+function renderMatchTimeline() {
+  const markers = tlAssignLanes(timelineMarkerGeometry(TL_W, TL_PAD), TL_AXIS_Y, 20, 7);
   const s = [];
   s.push(`<line x1="${TL_PAD}" y1="${TL_AXIS_Y}" x2="${TL_W - TL_PAD}" y2="${TL_AXIS_Y}" stroke="#1e2c47" stroke-width="2"/>`);
 
   // Half-time divider
-  const htX = tlX(45);
+  const htX = tlX(45 / 90);
   s.push(`<line x1="${htX}" y1="6" x2="${htX}" y2="${TL_H - 10}" stroke="#3a4a6a" stroke-width="1.5" stroke-dasharray="3,3"/>`);
-  const ht = htScoreLabel(match);
+  const ht = htScoreLabel(_match);
   if (ht) s.push(`<text x="${htX}" y="10" text-anchor="middle" font-size="9" fill="#8a9ab0" font-family="monospace">${escapeHtml(ht)}</text>`);
 
   // Minute labels
@@ -1035,36 +1052,31 @@ function renderMatchTimeline(match) {
 
   // Markers — plain markers first, goals last, so a goal always paints on top of a
   // same-minute non-goal marker instead of risking being hidden underneath it.
-  const plain = markers.filter(m => !m.opp.hasGoal);
-  const goals = markers.filter(m => m.opp.hasGoal);
+  const plain = markers.filter(m => !m.hasGoal);
+  const goals = markers.filter(m => m.hasGoal);
   [...plain, ...goals].forEach(m => {
-    const { opp, idx, x, y, col, r, setPiece } = m;
-    const fill = opp.hasGoal ? GOLD : col;
-    const outLbl = (OUT_LBL[opp.finalOutcome] || opp.finalOutcome || '').toUpperCase();
-    const teamName = opp.teamSide === 'home' ? (match.meta?.homeTeam || 'Home') : (match.meta?.awayTeam || 'Away');
-    const tip = `${opp.minute}' · ${teamName} · ${outLbl}`;
-    // Goals get a pulsing halo plus a ⚽ glyph on the dot itself (the same convention
-    // already used for a goal on the pitch's GK node) — size/color alone reads as "just a
-    // bigger dot" in a dense timeline; the ball makes it unmistakable at a glance.
-    const glow = opp.hasGoal
-      ? `<circle class="tl-goal-glow" cx="${x}" cy="${y}" r="${r + 5}" fill="${GOLD}" opacity=".3"/>`
-      : '';
-    const ring = setPiece ? `<circle cx="${x}" cy="${y}" r="${r + 2.5}" fill="none" stroke="${fill}" stroke-width="1" opacity=".45"/>` : '';
-    const ballGlyph = opp.hasGoal
-      ? `<text x="${x}" y="${y}" text-anchor="middle" dominant-baseline="central" font-size="${r + 3}">⚽</text>`
-      : '';
+    const fill = m.hasGoal ? GOLD : m.col;
+    const tip = timelineMarkerTip(m);
+    // Goals get a pulsing halo plus a ⚽ glyph on the dot itself — size/color alone reads
+    // as "just a bigger dot" in a dense timeline; the ball is unmistakable at a glance.
+    const glow = m.hasGoal
+      ? `<circle class="tl-goal-glow" cx="${m.x}" cy="${m.y}" r="${m.r + 5}" fill="${GOLD}" opacity=".3"/>` : '';
+    const ring = m.setPiece
+      ? `<circle cx="${m.x}" cy="${m.y}" r="${m.r + 2.5}" fill="none" stroke="${fill}" stroke-width="1" opacity=".45"/>` : '';
+    const ballGlyph = m.hasGoal
+      ? `<text x="${m.x}" y="${m.y}" text-anchor="middle" dominant-baseline="central" font-size="${m.r + 3}">⚽</text>` : '';
     // A transparent oversized circle enlarges the click/hover target beyond the visible
-    // dot without changing how big the marker actually looks.
-    s.push(`<g class="tl-marker${opp.hasGoal ? ' tl-goal' : ''}" data-idx="${idx}">
+    // dot; role/tabindex/aria-label make each marker keyboard-reachable like a row.
+    s.push(`<g class="tl-marker${m.hasGoal ? ' tl-goal' : ''}" data-idx="${m.idx}" role="button" tabindex="0" aria-label="${escapeHtml(tip)}">
       ${glow}${ring}
-      <circle cx="${x}" cy="${y}" r="${r + 5}" fill="transparent"/>
-      <circle class="tl-dot" cx="${x}" cy="${y}" r="${r}" fill="${fill}" opacity=".9"/>
+      <circle cx="${m.x}" cy="${m.y}" r="${m.r + 5}" fill="transparent"/>
+      <circle class="tl-dot" cx="${m.x}" cy="${m.y}" r="${m.r}" fill="${fill}" opacity=".9"/>
       ${ballGlyph}
       <title>${escapeHtml(tip)}</title>
     </g>`);
   });
 
-  return `<svg viewBox="0 0 ${TL_W} ${TL_H}" preserveAspectRatio="none" class="timeline-svg">${s.join('')}</svg>`;
+  return `<svg viewBox="0 0 ${TL_W} ${TL_H}" preserveAspectRatio="none" class="timeline-svg" role="group" aria-label="Match timeline">${s.join('')}</svg>`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1086,26 +1098,26 @@ function renderOppList(match) {
     const isHome = opp.teamSide === 'home';
     const col    = isHome ? HC : AC;
     const isGoal = opp.hasGoal;
-    const c      = stepsToChain(opp);
-
-    const startCls = opp.isLongBallSequence          ? 'st-long'
+    const startCls = opp.isLongBall          ? 'st-long'
                    : opp.startType === 'GK'  ? 'st-gk'
                    : opp.startType === 'MID' ? 'st-mid'
                    : opp.isCounterAttack     ? 'st-ca'
                    : 'st-def';
-    const startLbl = opp.isLongBallSequence ? 'LONG' : (opp.startType || '?');
+    const startLbl = opp.isLongBall ? 'LONG' : (opp.startType || '?');
 
     const outCol = OUT_COL[opp.finalOutcome] || '#8a9ab0';
     const isPenalty = opp.steps.some(s => s.isPenalty);
     const outLbl = (OUT_LBL[opp.finalOutcome] || '') + (isPenalty ? ' (pen)' : '');
 
-    html += `<div class="opp-row ${isHome?'home':'away'}${isGoal?' goal-row':''}"
-                 data-idx="${idx}">
-      <span class="opp-min" style="color:${isGoal?GOLD:col}">${opp.minute}'</span>
+    const pinned = idx === _pinnedIdx;
+    const expanded = pinned && $(`steps-${idx}`)?.classList.contains('open');
+    html += `<div class="opp-row ${isHome?'home':'away'}${isGoal?' goal-row':''}${pinned?' pinned':''}"
+                 data-idx="${idx}" role="button" tabindex="0" aria-pressed="${pinned}" aria-expanded="${expanded}" aria-controls="steps-${idx}">
+      <span class="opp-min" style="color:${isGoal?GOLD:col}">${escapeHtml(opp.minute)}'</span>
       ${renderMiniChain(opp)}
-      <span class="opp-start ${startCls}">${startLbl}</span>
-      <span style="font-size:12px;font-weight:600;color:${outCol};min-width:64px">${outLbl}</span>
-      <span class="opp-score${isGoal?' changed':''}">${opp.scoreAfter.home}–${opp.scoreAfter.away}</span>
+      <span class="opp-start ${startCls}">${escapeHtml(startLbl)}</span>
+      <span style="font-size:12px;font-weight:600;color:${outCol};min-width:64px">${escapeHtml(outLbl)}</span>
+      <span class="opp-score${isGoal?' changed':''}">${escapeHtml(opp.scoreAfter.home)}–${escapeHtml(opp.scoreAfter.away)}</span>
     </div>
     <div class="step-block" id="steps-${idx}">${renderStepDetail(opp)}</div>`;
   });
@@ -1148,17 +1160,13 @@ function classifyPassType(s) {
   return (s.passType || 'normal').toLowerCase();
 }
 function buildTypeCounts(opportunities, stepTypes, classify) {
-  const counts = { home: {}, away: {} };
+  const counts = { home: safeDict(), away: safeDict() };
   opportunities.forEach(opp => {
     opp.steps.forEach(s => {
       if (!stepTypes.includes(s.stepType)) return;
       const key = classify(s);
       if (!key) return;
-      // The step's own attackingSide, not opp.teamSide — a counter-attack flips who's
-      // actually attacking partway through the opportunity, so the opportunity's nominal
-      // starting side is wrong for any step after that boundary.
-      const side = s.attackingSide || opp.teamSide;
-      counts[side][key] = (counts[side][key] || 0) + 1;
+      counts[opp.teamSide][key] = (counts[opp.teamSide][key] || 0) + 1;
     });
   });
   return counts;
@@ -1167,43 +1175,24 @@ function renderTypeDistribution(title, counts) {
   const keys = [...new Set([...Object.keys(counts.home), ...Object.keys(counts.away)])]
     .sort((a, b) => ((counts.home[b]||0)+(counts.away[b]||0)) - ((counts.home[a]||0)+(counts.away[a]||0)));
   if (!keys.length) return '';
-  let html = `<div class="dist-title">${title}</div>`;
+  let html = `<div class="dist-title">${escapeHtml(title)}</div>`;
   keys.forEach(k => {
     const hv = counts.home[k] || 0, av = counts.away[k] || 0;
     html += statBarRow(k, hv, av, hv, av);
   });
   return html;
 }
-// isLongBallSequence describes the opportunity's own structural start (a back/wing-back
-// delivering straight into the box), which is unambiguous and always belongs to
-// opp.teamSide — a counter-attack can't happen on the very first step, so that part isn't
-// affected by the attribution bug the shot/goal counts below are guarding against.
-function computeLongBallStats(opportunities) {
-  const home = opportunities.filter(o => o.teamSide === 'home' && o.isLongBallSequence);
-  const away = opportunities.filter(o => o.teamSide === 'away' && o.isLongBallSequence);
-  // A shot/goal only counts toward "→ shot"/"→ goal" if it belongs to the SAME side
-  // that played the long ball. If the sequence turned into a counter-attack and the
-  // opponent shot or scored instead, that's a long ball that was lost, not one that
-  // produced a shot — opp.hasShot/opp.hasGoal alone can't tell the difference.
-  const hasOwnShot = o => o.steps.some(s =>
-    (s.stepType === 'SHOT' || s.stepType === 'FK_SHOT') && (s.attackingSide || o.teamSide) === o.teamSide);
-  const hasOwnGoal = o => o.steps.some(s =>
-    s.outcome === 'GOAL' && (s.attackingSide || o.teamSide) === o.teamSide);
-  const shots = arr => arr.filter(hasOwnShot).length;
-  const goals = arr => arr.filter(hasOwnGoal).length;
-  return {
-    home: { attempted: home.length, shots: shots(home), goals: goals(home) },
-    away: { attempted: away.length, shots: shots(away), goals: goals(away) },
-  };
-}
 function renderLongBallSummary(opportunities) {
-  const s = computeLongBallStats(opportunities);
-  if (!s.home.attempted && !s.away.attempted) return '';
+  const home = opportunities.filter(o => o.teamSide === 'home' && o.isLongBall);
+  const away = opportunities.filter(o => o.teamSide === 'away' && o.isLongBall);
+  if (!home.length && !away.length) return '';
+  const shots = arr => arr.filter(o => o.hasShot).length;
+  const goals = arr => arr.filter(o => o.hasGoal).length;
   let html = `<div class="dist-title">Long Balls</div>`;
-  html += statBarRow('attempted', s.home.attempted, s.away.attempted, s.home.attempted, s.away.attempted);
-  html += statBarRow('→ shot', s.home.shots, s.away.shots, s.home.shots, s.away.shots);
-  if (s.home.goals || s.away.goals)
-    html += statBarRow('→ goal', s.home.goals, s.away.goals, s.home.goals, s.away.goals);
+  html += statBarRow('attempted', home.length, away.length, home.length, away.length);
+  html += statBarRow('→ shot', shots(home), shots(away), shots(home), shots(away));
+  if (goals(home) || goals(away))
+    html += statBarRow('→ goal', goals(home), goals(away), goals(home), goals(away));
   return html;
 }
 
@@ -1215,14 +1204,12 @@ function renderLongBallSummary(opportunities) {
 // whether it was a high or low ball.
 const PASS_STEP_TYPES_FOR_STATS = ['START_PASS','PB_PASS','SP_PASS','FK_PASS'];
 function buildFWDelivery(opportunities) {
-  const laneCounts = { home: {}, away: {} };
-  const heightCounts = { home: {}, away: {} };
+  const laneCounts = { home: safeDict(), away: safeDict() };
+  const heightCounts = { home: safeDict(), away: safeDict() };
   opportunities.forEach(opp => {
     opp.steps.forEach(s => {
       if (!PASS_STEP_TYPES_FOR_STATS.includes(s.stepType) || s.to?.position !== 'FW') return;
-      // Same fix as buildTypeCounts — attribute by the pass step's own side, which can
-      // differ from opp.teamSide once a counter-attack has flipped the attacking team.
-      const side = s.attackingSide || opp.teamSide;
+      const side = opp.teamSide;
       const fromLane = lane(s.from?.position);
       laneCounts[side][fromLane] = (laneCounts[side][fromLane] || 0) + 1;
       const h = s.passHeight === 'high' ? 'high' : 'low';
@@ -1249,7 +1236,7 @@ function renderFWDelivery(opportunities) {
   return html;
 }
 
-// ── Execution quality scatter + chain pressure ────────────────────────────────────
+// ── Offense vs. defense scatter ──────────────────────────────────────────────────
 // The old single "chain total" metric silently summed attacker-side and defender-side
 // numbers together — e.g. a brilliant TACKLE (good for the defense) counted the exact
 // same direction as a brilliant PASS (good for the attack), so a high "total" could mean
@@ -1259,45 +1246,24 @@ function renderFWDelivery(opportunities) {
 //   defense: assistance, tackle, gkSave — the defending side's resistance (assistance is
 //     the defender's support per the manual/narrative: "X got assistance, and was close"
 //     describes the DEFENDER's positioning, not the attacker's)
-// A second bug beyond attribution: this used to be a SUM across every step in the chain,
-// so a longer chain scored higher even at identical per-action execution — a 3-action
-// chain averaging 67 and a 5-action chain averaging 64 would plot as if the 5-action one
-// were dramatically stronger, purely because it had more actions to add up. Averaging
-// instead of summing removes that length bias; the sum is still meaningful on its own
-// terms (more sustained buildup IS more pressure applied, not better execution) so it's
-// kept as a separate, explicitly-labeled stat below instead of being conflated with
-// quality in the same number.
+// Plotting one dot per opportunity on those two axes, colored by outcome, shows directly
+// whether goals cluster where offense is high and defense is low — the actual question
+// "does chain quality predict goals" is asking, instead of one ambiguous number.
 const OFFENSE_KEYS = ['pass', 'reception', 'shot'];
 const DEFENSE_KEYS = ['assistance', 'tackle', 'gkSave'];
-function sumStepValues(steps, keys) {
-  let total = 0, count = 0;
-  steps.forEach(s => {
+function sumStepValues(opp, keys) {
+  let total = 0;
+  opp.steps.forEach(s => {
     const v = s.values || {};
-    keys.forEach(k => { if (v[k]?.value != null) { total += v[k].value; count++; } });
+    keys.forEach(k => { if (v[k]?.value != null) total += v[k].value; });
   });
-  return { total, count };
-}
-// The side a chain's execution should be attributed to — whoever's step ended the
-// sequence (the shot, or the last duel if it never reached one), not opp.teamSide, which
-// names the wrong team for anything after a counter-attack boundary.
-function terminalSideOf(opp) {
-  const finalStep = opp.steps[opp.steps.length - 1];
-  return finalStep?.attackingSide || opp.teamSide;
+  return total;
 }
 function renderQualityScatter(opportunities) {
-  const pts = opportunities.map(o => {
-    // Sum offense/defense only from steps on the terminal side — after a counter-attack,
-    // the steps before the CA boundary belong to the OTHER team, and summing both sides'
-    // values into one dot would mix two different teams' execution into a single number.
-    const side = terminalSideOf(o);
-    const sideSteps = o.steps.filter(s => (s.attackingSide || o.teamSide) === side);
-    const offRes = sumStepValues(sideSteps, OFFENSE_KEYS), defRes = sumStepValues(sideSteps, DEFENSE_KEYS);
-    return {
-      off: offRes.count ? offRes.total / offRes.count : 0,
-      def: defRes.count ? defRes.total / defRes.count : 0,
-      goal: o.hasGoal, shot: o.hasShot, side,
-    };
-  });
+  const pts = opportunities.map(o => ({
+    off: sumStepValues(o, OFFENSE_KEYS), def: sumStepValues(o, DEFENSE_KEYS),
+    goal: o.hasGoal, shot: o.hasShot, side: o.teamSide,
+  }));
   if (pts.length < 6) return '';
 
   const W = 320, H = 220, PL = 20, PR = 14, PT = 10, PB = 24;
@@ -1320,39 +1286,14 @@ function renderQualityScatter(opportunities) {
     const op  = p.goal ? .95 : p.shot ? .55 : .28;
     s.push(`<circle cx="${x(p.off)}" cy="${y(p.def)}" r="${r}" fill="${col}" opacity="${op}"/>`);
   });
-  s.push(`<text x="${(PL+W-PR)/2}" y="${H-8}" text-anchor="middle" font-size="9" fill="#5a6f8c" font-family="monospace" letter-spacing="1">AVG OFFENSE (pass + reception + shot) →</text>`);
-  s.push(`<text x="0" y="0" text-anchor="middle" font-size="9" fill="#5a6f8c" font-family="monospace" letter-spacing="1" transform="translate(11 ${(PT+H-PB)/2}) rotate(-90)">AVG DEFENSE (assist + tackle + save) →</text>`);
+  s.push(`<text x="${(PL+W-PR)/2}" y="${H-8}" text-anchor="middle" font-size="9" fill="#5a6f8c" font-family="monospace" letter-spacing="1">OFFENSE (pass + reception + shot) →</text>`);
+  s.push(`<text x="0" y="0" text-anchor="middle" font-size="9" fill="#5a6f8c" font-family="monospace" letter-spacing="1" transform="translate(11 ${(PT+H-PB)/2}) rotate(-90)">DEFENSE (assist + tackle + save) →</text>`);
 
-  return `<div class="dist-title">Execution Quality</div>
-    <div class="qt-hint">One dot per opportunity. X/Y are the AVERAGE value per action on the attacking/defending
-      side (not a total — a longer chain doesn't score higher here just for having more actions in it; see Chain
-      Pressure below for the volume-of-buildup version of this). Gold = goal, bright = reached a shot, faint =
-      didn't. If the theory holds, gold dots should cluster bottom-right — strong offense, weak defense.</div>
+  return `<div class="dist-title">Offense vs Defense</div>
+    <div class="qt-hint">One dot per opportunity. X = attacking side's execution, Y = defending side's resistance
+      (assistance/tackle/save — higher is <em>better for the defense</em>). Gold = goal, bright = reached a shot,
+      faint = didn't. If the theory holds, gold dots should cluster bottom-right — strong offense, weak defense.</div>
     <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;background:#050b14;border-radius:6px;border:1px solid #1a2540">${s.join('')}</svg>`;
-}
-
-// "Pressure" = how much total attacking value a team's successful (shot-reaching)
-// sequences generate, on average — deliberately NOT normalized by chain length the way
-// Execution Quality above is, since a team sustaining a longer buildup before a shot IS
-// applying more pressure, not executing better. The two metrics are answering different
-// questions on purpose, and are now both available instead of the old single number that
-// conflated them.
-function renderChainPressure(opportunities) {
-  const totals = { home: [], away: [] };
-  opportunities.forEach(o => {
-    if (!o.hasShot) return;
-    const side = terminalSideOf(o);
-    if (!totals[side]) return;
-    const sideSteps = o.steps.filter(s => (s.attackingSide || o.teamSide) === side);
-    totals[side].push(sumStepValues(sideSteps, OFFENSE_KEYS).total);
-  });
-  if (!totals.home.length && !totals.away.length) return '';
-  const avg = arr => arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
-  const homeAvg = avg(totals.home), awayAvg = avg(totals.away);
-  return `<div class="dist-title">Chain Pressure</div>
-    <div class="qt-hint">Average TOTAL attacking value (summed across the whole chain, not averaged per action)
-      among sequences that reached a shot — a volume-of-buildup signal, distinct from Execution Quality above.</div>
-    ${statBarRow('avg. chain value', homeAvg, awayAvg, homeAvg, awayAvg)}`;
 }
 
 // The site's own stats table comes back as one flat, alphabetically-ish ordered dump —
@@ -1413,77 +1354,35 @@ function renderStats(stats, homeTeam, awayTeam, opportunities) {
     html += renderLongBallSummary(opportunities);
     html += renderFWDelivery(opportunities);
     html += renderQualityScatter(opportunities);
-    html += renderChainPressure(opportunities);
   }
   html += '</div>';
   return html;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// PHASES  — opportunities/shots/goals/possession by game window
+// PHASES  — exact opportunity/shot/goal counts by match window (upstream 0.2.6;
+// the share metric is labeled opportunity share, never possession — J-ratified)
 // ─────────────────────────────────────────────────────────────────────────────
-const GAME_PHASES = [
-  { label: '0–30\'',  hi: 30 },
-  { label: '30–45\'', hi: 45 },
-  { label: '45–70\'', hi: 70 },
-  { label: '70–90\'', hi: 90 },
-];
-function phaseIndexOf(minute) {
-  // parser.js has no stoppage-time token — opp.minute is always a plain 0-90 int — but
-  // clamp defensively anyway so a stray out-of-range value still lands in a bucket
-  // instead of silently falling out of every phase's totals.
-  const m = Math.max(0, Math.min(90, minute ?? 0));
-  for (let i = 0; i < GAME_PHASES.length; i++) if (m < GAME_PHASES[i].hi) return i;
-  return GAME_PHASES.length - 1; // minute === 90 belongs to the last window
-}
-function computePhaseStats(match) {
-  const stats = GAME_PHASES.map(p => ({
-    label: p.label,
-    home: { opps: 0, shots: 0, goals: 0 },
-    away: { opps: 0, shots: 0, goals: 0 },
-  }));
-  (match?.opportunities || []).forEach(opp => {
-    const phase = stats[phaseIndexOf(opp.minute)];
-    if (!phase) return;
-    // The opportunity itself belongs to whichever team created it — that's a legitimate
-    // "who generated this attacking chance" count regardless of how the sequence later
-    // resolved, so opp.teamSide is correct here.
-    phase[opp.teamSide].opps++;
-    // A shot/goal, though, belongs to whoever actually took it — attribute per SHOT/
-    // FK_SHOT step's own attackingSide rather than blindly crediting opp.teamSide, which
-    // is wrong for any step recorded after a counter-attack boundary. This also means a
-    // second shot within the same opportunity (a rebound) is counted correctly instead of
-    // collapsing into one opp.hasShot/opp.hasGoal boolean.
-    opp.steps.forEach(s => {
-      if (s.stepType !== 'SHOT' && s.stepType !== 'FK_SHOT') return;
-      const bucket = phase[s.attackingSide || opp.teamSide];
-      if (!bucket) return;
-      bucket.shots++;
-      if (s.outcome === 'GOAL') bucket.goals++;
-    });
-  });
-  return stats;
-}
 function renderPhaseStats(match) {
   if (!match?.opportunities?.length) return '<div class="no-data" style="padding:20px 0">No match data.</div>';
-  const stats = computePhaseStats(match);
+  const stats = computePhaseWindows(match.opportunities);
   let html = `<div style="padding:8px;overflow-y:auto;flex:1">`;
-  // The site's own Ball Possession stat is a single match-wide figure, not broken down by
-  // time — there's no parsed data giving a real per-window possession share. Opportunity
-  // share (each side's fraction of opportunities in that window) is the closest confident
-  // proxy derivable from what's actually parsed, so it's labeled as exactly that rather
-  // than passed off as the site's own possession number.
-  html += `<div class="qt-hint">Opportunities/shots/goals are exact counts per window. "Poss." is each side's share of opportunities in that window, used as a proxy — FinalWhistle's own Ball Possession stat isn't broken down by time.</div>`;
+  // The site's own Ball Possession stat is a single match-wide figure, not broken down
+  // by time — there is no parsed data giving a real per-window possession share.
+  // Opportunity share is the closest confident derivable figure, so it is labeled as
+  // exactly that and never passed off as the site's possession number.
+  html += `<div class="qt-hint">Opportunities, shots, and goals are exact counts per window. "Opportunity share" is each side's share of that window's opportunities — FinalWhistle's own Ball Possession stat is not broken down by time, so no possession figure is shown.</div>`;
   stats.forEach(s => {
     const totalOpps = s.home.opps + s.away.opps;
-    const homePoss = totalOpps ? Math.round(s.home.opps / totalOpps * 100) : 0;
-    const awayPoss = totalOpps ? 100 - homePoss : 0;
+    const homeShare = totalOpps ? Math.round(s.home.opps / totalOpps * 100) : 0;
+    const awayShare = totalOpps ? 100 - homeShare : 0;
     html += `<div class="dist-title">${escapeHtml(s.label)}</div>`;
     html += statBarRow('Opportunities', s.home.opps, s.away.opps, s.home.opps, s.away.opps);
     html += statBarRow('Shots', s.home.shots, s.away.shots, s.home.shots, s.away.shots);
     if (s.home.goals || s.away.goals)
       html += statBarRow('Goals', s.home.goals, s.away.goals, s.home.goals, s.away.goals);
-    html += statBarRow('Poss. (by opp. share)', homePoss + '%', awayPoss + '%', homePoss, awayPoss);
+    if (totalOpps)
+      html += statBarRow('Opportunity share', homeShare + '%', awayShare + '%', homeShare, awayShare);
   });
   html += '</div>';
   return html;
@@ -1491,29 +1390,15 @@ function renderPhaseStats(match) {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SQUAD  — tiredness/subs/position/mentality & style changes, split by team
+// (adopted from upstream 0.2.6; purely a re-presentation of tacticalEvents the
+// parser already extracts — no new scraping surface)
 // ─────────────────────────────────────────────────────────────────────────────
-// Tiredness reports aren't single events the way a substitution is — the same player can
-// be reported tired more than once over the match (tired at 40', very tired at 70') — so
-// unlike the other three categories these are grouped per player, each showing their full
-// sequence of reports, rather than listed as one flat chronological row per event.
-function groupTirednessByPlayer(events) {
-  const byPlayer = new Map();
-  events.forEach(ev => {
-    const key = ev.player?.name || '?';
-    if (!byPlayer.has(key)) byPlayer.set(key, { player: ev.player, entries: [] });
-    byPlayer.get(key).entries.push({ minute: ev.minute, level: ev.level });
-  });
-  const groups = [...byPlayer.values()];
-  groups.forEach(g => g.entries.sort((a, b) => (a.minute ?? 0) - (b.minute ?? 0)));
-  groups.sort((a, b) => (a.entries[0]?.minute ?? 0) - (b.entries[0]?.minute ?? 0));
-  return groups;
-}
 function renderTirednessGroup(g, col) {
   // Same 😴/🫩 convention statusDetail() already uses for the tired/very-tired badge
   // shown next to a player's name elsewhere in the app.
   const badges = g.entries.map(e => {
     const icon = e.level === 'VERY_TIRED' ? '😴' : '🫩';
-    return `<span class="tac-impact">${icon}${e.minute != null ? ' ' + e.minute + "'" : ''}</span>`;
+    return `<span class="tac-impact">${icon}${e.minute != null ? ' ' + escapeHtml(e.minute) + "'" : ''}</span>`;
   }).join(' ');
   return `<div class="tac-row" style="border-left-color:${col}">
     <span class="tac-text"><span class="p-nm" style="color:${col}">${lastName(g.player)}</span> <span class="p-pos">[${escapeHtml(g.player?.position) || '?'}]</span></span>
@@ -1525,19 +1410,19 @@ function renderSquadColumn(match, side) {
   const events = (match.tacticalEvents || []).filter(ev => ev.teamSide === side);
   const byMinute = (a, b) => (a.minute ?? 0) - (b.minute ?? 0);
 
-  const tiredness   = groupTirednessByPlayer(events.filter(ev => ev.type === 'TIREDNESS'));
-  const subs        = events.filter(ev => ev.type === 'SUBSTITUTION').sort(byMinute);
-  const posChanges  = events.filter(ev => ev.type === 'POSITION_CHANGE').sort(byMinute);
-  const mentaStyle  = events.filter(ev => ev.type === 'MENTALITY_CHANGE' || ev.type === 'STYLE_CHANGE').sort(byMinute);
+  const tiredness  = groupTirednessByPlayer(events.filter(ev => ev.type === 'TIREDNESS'));
+  const subs       = events.filter(ev => ev.type === 'SUBSTITUTION').sort(byMinute);
+  const posChanges = events.filter(ev => ev.type === 'POSITION_CHANGE').sort(byMinute);
+  const mentaStyle = events.filter(ev => ev.type === 'MENTALITY_CHANGE' || ev.type === 'STYLE_CHANGE').sort(byMinute);
 
   const teamName = side === 'home' ? (match.meta?.homeTeam || 'Home') : (match.meta?.awayTeam || 'Away');
   const col = side === 'home' ? HC : AC;
   const section = (title, count, rowsHtml, emptyLabel) =>
     `<div class="dist-title">${escapeHtml(title)} (${count})</div>` +
-    (count ? rowsHtml : `<div class="qt-hint">${emptyLabel}</div>`);
+    (count ? rowsHtml : `<div class="qt-hint">${escapeHtml(emptyLabel)}</div>`);
 
   let html = `<div style="flex:1;min-width:0">`;
-  html += `<div class="ps-team" style="color:${col};border-color:${col}44">${escapeHtml(teamName)}</div>`;
+  html += `<div class="ps-team" style="color:${col};border-color:${col}44">${escapeHtml(truncateDisplay(teamName, 40))}</div>`;
   html += section('Tiredness', tiredness.length, tiredness.map(g => renderTirednessGroup(g, col)).join(''), 'No tiredness reports.');
   html += section('Substitutions', subs.length, subs.map(renderTacticalRow).join(''), 'No substitutions.');
   html += section('Position Changes', posChanges.length, posChanges.map(renderTacticalRow).join(''), 'No position changes.');
@@ -1561,6 +1446,8 @@ let _hFlowData   = null;
 let _aFlowData   = null;
 let _statusEvents = null; // sorted tacticalEvents used to resolve injury/tiredness at a given minute
 let _teamFilter   = 'both'; // 'both' | 'home' | 'away' — which opportunities the list shows
+let _currentScrape = null;
+let _boundUrl = null;
 
 // The pitch is a static shell of layered <g> groups, rebuilt only when what they show
 // actually changes (a fresh scrape, or a Home/Away/Both filter switch — both go through
@@ -1575,13 +1462,22 @@ function buildBasePitch() {
   if (!wrap) return;
   // Respect the Home/Away/Both filter — showing the opponent's flow lines while only
   // their opportunities are hidden from the list would be misleading.
-  const showHome = _teamFilter !== 'away';
-  const showAway = _teamFilter !== 'home';
-  const hFlow = (showHome && _hFlowData) ? renderBaseFlow(_hFlowData.edgeCounts, _hFlowData.nodeCounts, 'home') : '';
-  const aFlow = (showAway && _aFlowData) ? renderBaseFlow(_aFlowData.edgeCounts, _aFlowData.nodeCounts, 'away') : '';
+  // Filters are explicitly by the opportunity's starting side. Aggregate only the
+  // visible starting opportunities, then retain both paths of any visible counter.
+  const visibleOpps = _match?.opportunities?.filter(opp =>
+    _teamFilter === 'both' || opp.teamSide === _teamFilter) || [];
+  const visibleHomeFlow = buildBaseFlow(visibleOpps, 'home');
+  const visibleAwayFlow = buildBaseFlow(visibleOpps, 'away');
+  const showHome = _teamFilter !== 'away' || visibleOpps.some(opp =>
+    getPossessionPaths(opp).some(path => path.side === 'home'));
+  const showAway = _teamFilter !== 'home' || visibleOpps.some(opp =>
+    getPossessionPaths(opp).some(path => path.side === 'away'));
+  const hFlow = showHome ? renderBaseFlow(visibleHomeFlow.edgeCounts, visibleHomeFlow.nodeCounts, 'home') : '';
+  const aFlow = showAway ? renderBaseFlow(visibleAwayFlow.edgeCounts, visibleAwayFlow.nodeCounts, 'away') : '';
   // Set innerHTML on a plain div — browser correctly namespace-parses the SVG tag
   wrap.innerHTML = `<svg viewBox="0 0 500 820" xmlns="http://www.w3.org/2000/svg"
     style="height:100%;width:auto;max-width:100%;max-height:calc(100vh - 80px);display:block">
+    ${renderArrowDefs()}
     <g id="pitch-outline">${renderPitchOutline()}</g>
     <g id="flow-home">${hFlow}</g>
     <g id="flow-away">${aFlow}</g>
@@ -1599,6 +1495,7 @@ function setHighlight(chainHtml, dim = false) {
   if (awayFlow) awayFlow.style.opacity = op;
 }
 let _hoveredIdx  = null;
+let _pinnedIdx   = null;
 
 function showErrors(errors, warnings) {
   let html = '';
@@ -1690,9 +1587,34 @@ function renderScorersRow(scorers) {
 }
 
 function render(scrape) {
+  _hoveredIdx = null;
+  _pinnedIdx = null;
+  _teamFilter = 'both';
+  _hFlowData = null;
+  _aFlowData = null;
+  $('pass-summary').style.display = 'none';
+  $('pass-summary').replaceChildren();
+  $('raw-panel').style.display = 'none';
+  $('raw-text').textContent = '';
+  $('opp-summary').replaceChildren();
+  $('opp-summary').style.display = 'none';
+  let clean;
+  try {
+    clean = validateScrapeResult(scrape, _boundUrl);
+  } catch {
+    resetViewer('Invalid match data. Return to the report and start a new scrape.');
+    showErrors(['INVALID_DATA: The service worker returned data outside the hardened schema. Nothing was rendered.']);
+    $('status').textContent = 'Invalid data';
+    return;
+  }
+  scrape = clean;
+  _boundUrl ||= scrape.url;
+  _currentScrape = scrape;
+
   // Parse first so we have final score for the header + any parse warnings
   _match = null;
   let parseWarnings = [];
+  const parseErrors = [];
   if (scrape.narrative) {
     try {
       _match = parseMatch(scrape.telemetry||'', scrape.narrative);
@@ -1700,9 +1622,14 @@ function render(scrape) {
       _statusEvents = [...(_match.tacticalEvents||[])].sort((a,b) => (a.minute??0) - (b.minute??0));
       _statusCache.clear();
     }
-    catch(e) { showErrors([...(scrape.errors||[]), 'PARSE_ERROR: '+e.message], scrape.warnings); }
+    catch(e) { parseErrors.push('PARSE_ERROR: ' + String(e?.message || 'The report could not be parsed.')); }
   }
-  showErrors(scrape.errors, [...(scrape.warnings||[]), ...parseWarnings]);
+  const staleWarnings = [];
+  const age = Date.now() - scrape.scrapedAt;
+  if (age > STALE_AFTER_MS) {
+    staleWarnings.push(`STALE_DATA: This session scrape is ${Math.max(1, Math.floor(age / 60_000))} minutes old. Scrape again only if the original report tab is still unchanged.`);
+  }
+  showErrors([...scrape.errors, ...parseErrors], [...scrape.warnings, ...parseWarnings, ...staleWarnings]);
   $('tabs').style.display = 'flex';
 
   // Header: teams + final score (after parse so score is available)
@@ -1713,47 +1640,58 @@ function render(scrape) {
   const awayTeam = _match?.meta?.awayTeam || scrape.awayTeam || '?';
   const scoreStr = (fs && (fs.home > 0 || fs.away > 0)) ? `${fs.home} – ${fs.away}` : 'vs';
   meta.innerHTML =
-    `<div class="meta-ts-row">scraped ${new Date(scrape.scrapedAt).toLocaleTimeString()}</div>` +
+    `<div class="meta-ts-row">scraped ${escapeHtml(new Date(scrape.scrapedAt).toLocaleTimeString())}</div>` +
     `<div class="meta-top">` +
       `<span class="home">${escapeHtml(homeTeam)}</span>` +
-      `<span class="header-score">${scoreStr}</span>` +
+      `<span class="header-score">${escapeHtml(scoreStr)}</span>` +
       `<span class="away">${escapeHtml(awayTeam)}</span>` +
     `</div>` +
     renderScorersRow(buildScorers(_match));
 
-  // Raw panels — colorized the same way the per-opportunity hover raw-text panel
-  // already is (player names by team side, quality words by tier), plus the same
-  // treatment applied to the telemetry's numeric values via colorizeTelemetryLine. Each
-  // line is also tagged with data-opp-idx so a timeline marker click can scroll straight
-  // to the block for that opportunity (see clickTimelineMarker/scrollToRawLine).
-  const registry = _match?.playerRegistry;
-  $('raw-narrative-box').innerHTML = scrape.narrative
-    ? renderColorizedNarrative(scrape.narrative, registry)
-    : 'No narrative.';
-  $('raw-telemetry-box').innerHTML = scrape.telemetry
-    ? renderColorizedTelemetry(scrape.telemetry, _match)
-    : 'No telemetry.';
+  // Raw panels — colorized (with per-opportunity anchors for timeline jumps) only when
+  // the parse succeeded: a successful parseMatch proves the inputs passed every size and
+  // line budget, and supplies the player registry the coloring needs. A failed parse
+  // falls back to plain text, never to unbounded HTML construction.
+  if (_match) {
+    $('raw-narrative-box').innerHTML = scrape.narrative
+      ? renderColorizedNarrative(scrape.narrative, _match.playerRegistry)
+      : 'No narrative.';
+    $('raw-telemetry-box').innerHTML = scrape.telemetry
+      ? renderColorizedTelemetry(scrape.telemetry, _match)
+      : 'No telemetry.';
+  } else {
+    $('raw-narrative-box').textContent = scrape.narrative || 'No narrative.';
+    $('raw-telemetry-box').textContent = scrape.telemetry || 'No telemetry.';
+  }
+
+  // Site statistics remain useful even if the narrative parser fails.
+  $('panel-stats').innerHTML = renderStats(
+    scrape.statistics,
+    scrape.homeTeam,
+    scrape.awayTeam,
+    _match?.opportunities || [],
+  );
+  $('panel-phases').innerHTML = renderPhaseStats(_match);
+  $('panel-squad').innerHTML = renderSquadTab(_match);
 
   if (!_match?.opportunities?.length) {
     $('opp-list').innerHTML = `<div class="no-data">${scrape.narrative ? 'Parse failed.' : 'No match data.'}</div>`;
     $('timeline-wrap').style.display = 'none';
-    $('timeline-wrap').innerHTML = '';
+    $('timeline-wrap').replaceChildren();
+    buildBasePitch();
+    updateExportControls();
     return;
   }
 
   const { opportunities } = _match;
   renderOppSummaryAndList();
 
-  // Stats
-  $('panel-stats').innerHTML = renderStats(scrape.statistics, scrape.homeTeam, scrape.awayTeam, opportunities);
-  $('panel-phases').innerHTML = renderPhaseStats(_match);
-  $('panel-squad').innerHTML = renderSquadTab(_match);
-
   // Pitch — rebuild entire SVG as one string (SVG namespace safe)
   try {
     _hFlowData = buildBaseFlow(opportunities, 'home');
     _aFlowData = buildBaseFlow(opportunities, 'away');
     buildBasePitch();
+    updateExportControls();
   } catch(e) {
     showErrors([...(scrape.errors||[]), 'PITCH_ERROR: '+e.message]);
   }
@@ -1769,175 +1707,157 @@ function renderOppSummaryAndList() {
   const g = opportunities.filter(o=>o.hasGoal).length;
   $('opp-summary').style.display = 'flex';
   $('opp-summary').innerHTML =
-    `<span class="filter-pill${_teamFilter==='both'?' active':''}" data-filter="both">Both (${opportunities.length})</span>` +
-    `<span class="filter-pill${_teamFilter==='home'?' active':''}" data-filter="home">Home (${h})</span>` +
-    `<span class="filter-pill${_teamFilter==='away'?' active':''}" data-filter="away">Away (${a})</span>` +
-    `<span class="opp-summary-hint">${g} goal${g!==1?'s':''} · click = expand · hover = pitch</span>`;
+    `<button class="filter-pill${_teamFilter==='both'?' active':''}" data-filter="both" aria-pressed="${_teamFilter==='both'}">Both (${opportunities.length})</button>` +
+    `<button class="filter-pill${_teamFilter==='home'?' active':''}" data-filter="home" aria-pressed="${_teamFilter==='home'}">Home (${h})</button>` +
+    `<button class="filter-pill${_teamFilter==='away'?' active':''}" data-filter="away" aria-pressed="${_teamFilter==='away'}">Away (${a})</button>` +
+    `<span class="opp-summary-hint">${g} goal${g!==1?'s':''} · hover = preview · click = pin / expand</span>`;
   $('opp-list').innerHTML = renderOppList(_match);
 
   const tlWrap = $('timeline-wrap');
   tlWrap.style.display = 'block';
-  tlWrap.innerHTML = renderMatchTimeline(_match);
+  tlWrap.innerHTML = renderMatchTimeline();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // HOVER / CLICK INTERACTIONS
 // ─────────────────────────────────────────────────────────────────────────────
-// Renders one opportunity's pitch highlight chain, pass summary, and raw-narrative
-// overlay — the actual "show this opportunity's detail" work, shared by hoverOpp (live
-// preview while the mouse is over a row/marker) and unhoverOpp's pinned-opportunity
-// restore (see clickOpp) so there's one implementation of what "showing an opportunity
-// on the pitch" means, not two that could drift apart.
-function showPitchDetail(opp, dim) {
-  try { setHighlight(renderHighlightChain(opp), dim); } catch(e) { console.error('pitch highlight error', e); }
+function refreshPossessionFocus() {
+  const activeIdx = _hoveredIdx ?? _pinnedIdx;
+  document.querySelectorAll('.opp-row').forEach(row => {
+    const idx = Number.parseInt(row.dataset.idx, 10);
+    const pinned = idx === _pinnedIdx;
+    row.classList.toggle('hovered', idx === _hoveredIdx);
+    row.classList.toggle('pinned', pinned);
+    row.setAttribute('aria-pressed', String(pinned));
+    row.setAttribute('aria-expanded', String($(`steps-${idx}`)?.classList.contains('open') || false));
+  });
+  // The timeline mirrors the same single selection model: hover preview + pinned marker.
+  document.querySelectorAll('.tl-marker').forEach(marker => {
+    const idx = Number.parseInt(marker.dataset.idx, 10);
+    marker.classList.toggle('hovered', idx === _hoveredIdx);
+    marker.classList.toggle('selected', idx === _pinnedIdx);
+    marker.setAttribute('aria-pressed', String(idx === _pinnedIdx));
+  });
+  if (_pinnedIdx === null) clearRawHighlights();
+
+  if (!_match || !Number.isSafeInteger(activeIdx) || !_match.opportunities[activeIdx]) {
+    setHighlight('', false);
+    $('pass-summary').style.display = 'none';
+    $('raw-panel').style.display = 'none';
+    updateExportControls();
+    return;
+  }
+
+  const opp = _match.opportunities[activeIdx];
+  try { setHighlight(renderPossessionHighlight(opp), true); }
+  catch (error) { console.error('pitch focus error', error); }
+
   const ps = $('pass-summary');
-  ps.style.display = 'block';
-  ps.innerHTML = buildPassSummary(opp);
+  const summary = buildPassSummary(opp);
+  ps.style.display = summary ? 'block' : 'none';
+  ps.innerHTML = summary;
   if (opp.rawLines?.length) {
     $('raw-panel').style.display = 'block';
     $('raw-text').innerHTML = opp.rawLines
-      .map(l => colorizeNarrativeLine(l, _match.playerRegistry))
+      .map(line => colorizeNarrativeLine(line, _match.playerRegistry))
       .join('\n');
+  } else {
+    $('raw-panel').style.display = 'none';
   }
+  updateExportControls();
 }
 
 function hoverOpp(idx) {
-  if (!_match) return;
+  if (!_match?.opportunities?.[idx]) return;
   // mouseover re-fires for every child element inside the row (mini-chain SVG shapes,
   // the minute label, the badge, ...) — without this guard each of those redundantly
   // triggers a full pitch SVG rebuild while the mouse never actually left the row.
   if (idx === _hoveredIdx) return;
   _hoveredIdx = idx;
-  const opp = _match.opportunities[idx];
-  // Highlight row — match by data-idx (the original, unfiltered opportunity index), not
-  // DOM position: when the Home/Away filter is active, filtered-out rows are missing from
-  // this NodeList, so DOM position no longer lines up with the opportunity's real index.
-  document.querySelectorAll('.opp-row').forEach(r => {
-    r.classList.toggle('hovered', parseInt(r.dataset.idx) === idx);
-  });
-  document.querySelectorAll('.tl-marker').forEach(m => {
-    m.classList.toggle('hovered', parseInt(m.dataset.idx) === idx);
-  });
-  showPitchDetail(opp, true);
+  refreshPossessionFocus();
 }
 
 function unhoverOpp() {
   if (_hoveredIdx === null) return;
   _hoveredIdx = null;
-  document.querySelectorAll('.opp-row').forEach(r => r.classList.remove('hovered'));
-  document.querySelectorAll('.tl-marker').forEach(m => m.classList.remove('hovered'));
-
-  // Clicking an opportunity pins its pitch detail so it survives the mouse leaving the
-  // row (see clickOpp/syncPinnedState) — the currently-expanded step-block IS that pinned
-  // state, so revert to showing whichever one is open instead of going blank.
-  const openBlock = document.querySelector('.step-block.open');
-  if (openBlock && _match) {
-    const pinnedIdx = parseInt(openBlock.id.replace('steps-', ''));
-    const pinnedOpp = _match.opportunities[pinnedIdx];
-    if (pinnedOpp) { showPitchDetail(pinnedOpp, true); return; }
-  }
-
-  setHighlight('', false);
-  $('pass-summary').style.display = 'none';
-  $('raw-panel').style.display = 'none';
+  refreshPossessionFocus();
 }
 
-// The currently-expanded step-block IS the pin/selection state — there's no separate
-// variable to keep in sync, just a query for whichever block has .open, mirrored onto the
-// matching timeline marker and opp-row. Called from clickOpp so every path that can open/
-// close a row (a direct row click, or a timeline marker click via clickTimelineMarker)
-// stays in sync.
-function syncPinnedState() {
-  const openBlock = document.querySelector('.step-block.open');
-  const openIdx = openBlock ? openBlock.id.replace('steps-', '') : null;
-  const idx = openIdx == null ? null : parseInt(openIdx);
-  document.querySelectorAll('.tl-marker').forEach(m => {
-    m.classList.toggle('selected', parseInt(m.dataset.idx) === idx);
-  });
-  document.querySelectorAll('.opp-row').forEach(r => {
-    r.classList.toggle('pinned', parseInt(r.dataset.idx) === idx);
-  });
+function clickOpp(idx) {
+  const block = $(`steps-${idx}`);
+  if (!block || !_match?.opportunities?.[idx]) return;
+  _pinnedIdx = _pinnedIdx === idx ? null : idx;
+  const isOpen = block.classList.contains('open');
+  // Close all
+  document.querySelectorAll('.step-block').forEach(b => b.classList.remove('open'));
+  if (!isOpen) block.classList.add('open');
+  refreshPossessionFocus();
 }
-function markTimelineSelected(idx) {
-  document.querySelectorAll('.tl-marker').forEach(m => {
-    m.classList.toggle('selected', parseInt(m.dataset.idx) === idx);
+
+// ── Timeline navigation (upstream 0.2.6 concept, rebuilt on our pin model) ────
+function clearRawHighlights() {
+  document.querySelectorAll('.raw-line.raw-hl').forEach(el => {
+    el.classList.remove('raw-hl');
+    el.style.borderLeftColor = '';
   });
 }
 
 // Highlights the raw-line block(s) tagged with this opportunity's index inside a raw
 // panel (Narrative or Telemetry) and scrolls the first into view — the same navigation
 // job scrollIntoView-on-the-row does for the Opportunities tab, just against the
-// data-opp-idx anchors renderColorizedNarrative/renderColorizedTelemetry attach to each
-// line instead of a single row element.
+// data-opp-idx anchors renderColorizedNarrative/renderColorizedTelemetry attach.
 function scrollToRawLine(boxId, idx) {
   const box = $(boxId);
   if (!box) return;
-  box.querySelectorAll('.raw-line.raw-hl').forEach(el => {
-    el.classList.remove('raw-hl'); el.style.borderLeftColor = '';
-  });
+  clearRawHighlights();
   const lines = box.querySelectorAll(`.raw-line[data-opp-idx="${idx}"]`);
   if (!lines.length) return;
   const opp = _match?.opportunities?.[idx];
   const col = opp?.teamSide === 'home' ? HC : opp?.teamSide === 'away' ? AC : '#6fb3d9';
   lines.forEach(el => { el.classList.add('raw-hl'); el.style.borderLeftColor = col; });
   lines[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
-  markTimelineSelected(idx);
 }
 
-function clickOpp(idx) {
-  const block = $(`steps-${idx}`);
-  if (!block) return;
-  const isOpen = block.classList.contains('open');
-  // Close all
-  document.querySelectorAll('.step-block').forEach(b => b.classList.remove('open'));
-  if (!isOpen) block.classList.add('open');
-  syncPinnedState();
-
-  // Un-pinning while the mouse has already left the row (e.g. via a marker click that
-  // toggled the same opportunity closed) should drop back to blank instead of leaving a
-  // stale chain on screen with nothing selected to justify it.
-  if (isOpen && _hoveredIdx === null) {
-    setHighlight('', false);
-    $('pass-summary').style.display = 'none';
-    $('raw-panel').style.display = 'none';
-  }
-}
-
-// Clicking a timeline marker locates the matching opportunity row, scrolls it into view,
-// and reuses the exact same interactions a real row click/hover would trigger — hoverOpp
-// for the pitch highlight/chain detail, clickOpp for the expand + selection state — rather
-// than building a second, parallel selection system just for the timeline.
+// Clicking a timeline marker performs the exact same pin/expand a row click does — one
+// selection system, not a parallel one. On the Narrative/Telemetry tabs, "take me to
+// that moment" means jumping to the matching block within the tab the user is already
+// on; every other tab falls back to the Opportunities list.
 function clickTimelineMarker(idx) {
-  // The pitch/chain-detail panel on the right isn't tab-gated — it's always visible
-  // regardless of which left-hand tab is active — so this always updates it, the same
-  // "normal" hover behavior a row click gets on the Opportunities tab.
-  hoverOpp(idx);
-
-  // The timeline is shared across every tab (it sits alongside the filter pills, not
-  // inside any one panel). On Narrative/Telemetry, "take me to that part" means jumping
-  // to the matching block within the tab the user is already on, not away from it —
-  // mirroring the exact row-scroll+select interaction the Opportunities tab already has,
-  // just anchored to data-opp-idx-tagged raw-line blocks instead of an opp-row. Statistics
-  // has no per-minute content to anchor to, so it falls back to switching tabs.
+  if (!Number.isSafeInteger(idx) || !_match?.opportunities?.[idx]) return;
   const activeTab = document.querySelector('.tab.active')?.dataset.tab;
-  if (activeTab === 'raw-narrative') return scrollToRawLine('raw-narrative-box', idx);
-  if (activeTab === 'raw-telemetry') return scrollToRawLine('raw-telemetry-box', idx);
-
-  activateTab('opps');
-  const row = document.querySelector(`.opp-row[data-idx="${idx}"]`);
-  if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (activeTab === 'raw-narrative' || activeTab === 'raw-telemetry') {
+    clickOpp(idx);
+    if (_pinnedIdx === idx) {
+      scrollToRawLine(activeTab === 'raw-narrative' ? 'raw-narrative-box' : 'raw-telemetry-box', idx);
+    }
+    return;
+  }
+  const oppsTab = document.querySelector('.tab[data-tab="opps"]');
+  if (oppsTab && activeTab !== 'opps') activateTab(oppsTab);
   clickOpp(idx);
+  if (_pinnedIdx === idx) {
+    document.querySelector(`.opp-row[data-idx="${idx}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // TABS
 // ─────────────────────────────────────────────────────────────────────────────
-function activateTab(name) {
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
-  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-  $(`panel-${name}`)?.classList.add('active');
+function activateTab(t) {
+  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(x=>x.setAttribute('aria-selected', String(x === t)));
+  document.querySelectorAll('.panel').forEach(x=>x.classList.remove('active'));
+  t.classList.add('active');
+  $(`panel-${t.dataset.tab}`).classList.add('active');
 }
-document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => activateTab(t.dataset.tab)));
+document.querySelectorAll('.tab').forEach(t => {
+  t.addEventListener('click', () => activateTab(t));
+  t.addEventListener('keydown', event => {
+    if (!['Enter', ' '].includes(event.key)) return;
+    event.preventDefault();
+    activateTab(t);
+  });
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // OPP LIST EVENT DELEGATION  (inline handlers blocked by extension CSP)
@@ -1964,76 +1884,794 @@ document.addEventListener('click', e => {
   const pill = e.target.closest('.filter-pill');
   if (pill?.dataset.filter) {
     _teamFilter = pill.dataset.filter;
-    unhoverOpp(); // no-op if nothing was hovered — the explicit buildBasePitch below covers that case
+    _hoveredIdx = null;
+    _pinnedIdx = null;
     renderOppSummaryAndList();
     buildBasePitch(); // filter changes which flow layer(s) show, so this needs the full rebuild
+    refreshPossessionFocus();
+  }
+});
+document.addEventListener('keydown', e => {
+  if (!['Enter', ' '].includes(e.key)) return;
+  const row = e.target.closest?.('.opp-row');
+  if (row?.dataset.idx !== undefined) {
+    e.preventDefault();
+    clickOpp(Number.parseInt(row.dataset.idx, 10));
+    return;
+  }
+  const marker = e.target.closest?.('.tl-marker');
+  if (marker?.dataset.idx !== undefined) {
+    e.preventDefault();
+    clickTimelineMarker(Number.parseInt(marker.dataset.idx, 10));
   }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // BUTTONS
 // ─────────────────────────────────────────────────────────────────────────────
-$('btn-scrape').addEventListener('click', async () => {
-  $('status').textContent = 'Scraping…'; $('btn-scrape').disabled = true;
+const _launchParams = new URLSearchParams(location.search);
+const _flowId = _launchParams.get('flow');
+const _flowNonce = _launchParams.get('nonce');
+const _hasRuntime = typeof chrome !== 'undefined' && !!chrome.runtime?.sendMessage;
+const _isLocalFixture = location.protocol === 'file:' ||
+  (location.origin === 'http://127.0.0.1:8765' && _launchParams.get('fixture') === '1');
+
+const COMPACT_EXPORT_WIDTH = 1600;
+const COMPACT_EXPORT_HEIGHT = 1200;
+const FULL_VIEW_EXPORT_WIDTH = 1920;
+const FULL_VIEW_EXPORT_HEIGHT = 1080;
+const EXPORT_MAX_BYTES = 5_000_000;
+
+function exportDimensions(scope) {
+  return scope === 'full-view'
+    ? { width: FULL_VIEW_EXPORT_WIDTH, height: FULL_VIEW_EXPORT_HEIGHT }
+    : { width: COMPACT_EXPORT_WIDTH, height: COMPACT_EXPORT_HEIGHT };
+}
+
+function updateExportControls() {
+  const hasMatch = !!_match?.opportunities?.length && !!_currentScrape?.url;
+  const hasPin = hasMatch && Number.isSafeInteger(_pinnedIdx) && !!_match.opportunities[_pinnedIdx];
+  const scope = $('export-scope');
+  const possessionOption = $('export-possession-option');
+  if (!scope || !possessionOption) return;
+  scope.disabled = !hasMatch;
+  possessionOption.disabled = !hasPin;
+  if (!hasPin && scope.value === 'possession') scope.value = 'full-view';
+  $('btn-save-jpg').disabled = !hasMatch || (scope.value === 'possession' && !hasPin);
+  $('btn-whole').disabled = !hasPin;
+}
+
+function exportSummaryLines(scope, opp) {
+  if (scope === 'overview') {
+    const home = _match.opportunities.filter(item => item.teamSide === 'home');
+    const away = _match.opportunities.filter(item => item.teamSide === 'away');
+    const count = (items, predicate) => items.filter(predicate).length;
+    return [
+      ['View', 'Whole-match overview'],
+      ['Home starting opportunities', home.length],
+      ['Away starting opportunities', away.length],
+      ['Shot opportunities', count(_match.opportunities, item => item.hasShot)],
+      ['Goals', count(_match.opportunities, item => item.hasGoal)],
+      ['Counters', count(_match.opportunities, item => item.isCounterAttack)],
+    ];
+  }
+  const paths = getPossessionPaths(opp);
+  const finalStep = opp.steps?.at(-1);
+  const finalSide = finalStep?.isCA === true
+    ? paths.find(path => path.kind === 'counterattack')?.side
+    : paths.find(path => path.kind === 'primary')?.side;
+  const finalTeam = finalSide === 'home' ? _match.meta?.homeTeam
+    : finalSide === 'away' ? _match.meta?.awayTeam : null;
+  return [
+    ['View', `Pinned possession ${_pinnedIdx + 1}`],
+    ['Minute', `${opp.minute ?? '?'}'`],
+    ['Opportunity started by', opp.team || opp.teamSide || '?'],
+    ['Score after', `${opp.scoreAfter?.home ?? 0}-${opp.scoreAfter?.away ?? 0}`],
+    ['Final attacking path', finalTeam || finalSide || '?'],
+    ['Outcome', opp.finalOutcome || 'Unknown'],
+    ['Paths', paths.map(path => path.kind === 'counterattack' ? 'Counter' : 'Starting').join(' + ')],
+  ];
+}
+
+function wrapExportText(value, maxChars = 48, maxLines = 2) {
+  if (!Number.isSafeInteger(maxChars) || maxChars < 4 ||
+      !Number.isSafeInteger(maxLines) || maxLines < 1) return [];
+  const bounded = truncateDisplay(value, Math.min(240, maxChars * maxLines));
+  let remaining = [...bounded.replace(/\s+/g, ' ').trim()];
+  const lines = [];
+  while (remaining.length && lines.length < maxLines) {
+    if (remaining.length <= maxChars) {
+      lines.push(remaining.join(''));
+      remaining = [];
+      break;
+    }
+    let cut = maxChars;
+    for (let index = maxChars; index >= Math.floor(maxChars * 0.55); index -= 1) {
+      if (/\s/.test(remaining[index] || '')) { cut = index; break; }
+    }
+    lines.push(remaining.slice(0, cut).join('').trimEnd());
+    remaining = remaining.slice(cut);
+    while (remaining[0] && /\s/.test(remaining[0])) remaining.shift();
+  }
+  if (remaining.length && lines.length) {
+    lines[lines.length - 1] = truncateDisplay(`${lines.at(-1)}…`, maxChars);
+  }
+  return lines;
+}
+
+function exportPersonLabel(player) {
+  const name = truncateDisplay(player?.name, 48).trim();
+  const shortName = name.split(/\s+/).filter(Boolean).at(-1) || '?';
+  const position = truncateDisplay(player?.position || '?', 8);
+  return `${shortName} [${position}]`;
+}
+
+function exportQualityValue(label, value) {
+  if (value?.value === null || value?.value === undefined) return null;
+  return `${label} ${truncateDisplay(value.value, 8)} ${truncateDisplay(value.label, 16)}`.trim();
+}
+
+function exportStepSummary(step) {
+  const values = step?.values || {};
+  const label = step?.isPenalty ? 'PENALTY' : (STEP_TYPE_LBL[step?.stepType] || step?.stepType || '?');
+  let route = '';
+  const metrics = [];
+  switch (step?.stepType) {
+    case 'START_PASS': case 'PB_PASS': case 'SP_PASS': case 'FK_PASS':
+      route = `${exportPersonLabel(step.from)} → ${exportPersonLabel(step.to)}`;
+      metrics.push(exportQualityValue('Pass', values.pass));
+      if (step.passHeight === 'high') metrics.push('high');
+      if (step.passType && step.passType !== 'normal') metrics.push(truncateDisplay(step.passType, 18));
+      break;
+    case 'MID_DUEL': case 'PB_DUEL': case 'SP_DUEL': case 'FK_DUEL':
+      route = `${exportPersonLabel(step.attacker)} vs ${exportPersonLabel(step.defender)}`;
+      metrics.push(exportQualityValue('Rec', values.reception));
+      metrics.push(exportQualityValue('Ast', values.assistance));
+      metrics.push(exportQualityValue('Tack', values.tackle));
+      if (step.fouler?.name) metrics.push(`foul ${exportPersonLabel(step.fouler)}`);
+      if (step.yellowCard?.name) metrics.push(`YC ${exportPersonLabel(step.yellowCard)}`);
+      break;
+    case 'DRIB':
+      route = `${exportPersonLabel(step.dribbler)} vs ${exportPersonLabel(step.defender)}`;
+      metrics.push(exportQualityValue('Rec', values.reception));
+      metrics.push(exportQualityValue('Ast', values.assistance));
+      metrics.push(exportQualityValue('Tack', values.tackle));
+      break;
+    case 'SHOT': case 'FK_SHOT':
+      route = `${exportPersonLabel(step.shooter)} vs ${exportPersonLabel(step.gk)}`;
+      if (step.shotType && step.shotType !== 'goal') metrics.push(truncateDisplay(step.shotType, 18));
+      if (step.shotAngle) metrics.push('weak angle');
+      if (step.oneOnOne) metrics.push('1v1');
+      if (step.isLongShot) metrics.push('long');
+      metrics.push(exportQualityValue('Sh', values.shot));
+      metrics.push(exportQualityValue('Sa', values.gkSave));
+      break;
+    default:
+      route = truncateDisplay(step?.stepType || '?', 48);
+  }
+  return {
+    label: truncateDisplay(label, 14),
+    route: truncateDisplay(route, 60),
+    metrics: truncateDisplay(metrics.filter(Boolean).join(' · '), 90),
+    outcome: truncateDisplay(OUT_LBL[step?.outcome] || step?.outcome || '', 18),
+    isCA: step?.isCA === true,
+  };
+}
+
+function renderFullViewMiniChain(opp, x, y) {
+  const chain = stepsToChain(opp);
+  const chainSide = chain.isCA ? oppositeTeamSide(opp.teamSide) : opp.teamSide;
+  const color = chainSide === 'home' ? HC : AC;
+  const midOk = chain.midOut === 'advanced';
+  const pbOk = chain.pbReached;
+  const actionOk = chain.pbOut === 'attempt';
+  const isIntercept = chain.pbOut === 'int';
+  const actionColor = actionOk && chain.gkRes === 'goal' ? GOLD
+    : actionOk && chain.gkRes === 'save' ? '#9aa5b5'
+    : actionOk && chain.gkRes === 'miss' ? '#d4954a'
+    : actionOk ? color : '#1a2540';
+  const colors = [
+    color,
+    midOk ? color : CLR,
+    isIntercept ? '#d4a850' : (pbOk && actionOk) ? color : pbOk ? CLR : '#1a2540',
+    actionColor,
+  ];
+  const points = [0, 20, 40, 60];
+  const dash = chain.isCA ? ' stroke-dasharray="3,3"' : '';
+  let svg = '';
+  for (let index = 0; index < 3; index += 1) {
+    if (index === 1 && !midOk) continue;
+    if (index === 2 && !(pbOk && actionOk)) continue;
+    svg += `<line x1="${x + points[index] + 4}" y1="${y}" x2="${x + points[index + 1] - 4}" y2="${y}" stroke="${color}" stroke-width="1.5" opacity=".55"${dash}/>`;
+  }
+  points.forEach((offset, index) => {
+    if (index === 2 && !pbOk) return;
+    if (index === 3 && !actionOk) return;
+    svg += `<circle cx="${x + offset}" cy="${y}" r="4" fill="${colors[index]}"/>`;
+  });
+  return svg;
+}
+
+function oppositeTeamSide(side) {
+  return side === 'home' ? 'away' : side === 'away' ? 'home' : null;
+}
+
+function fullViewStartStyle(opp) {
+  if (opp?.isLongBall) return { label: 'LONG', fill: '#00302a', text: '#5cd9b8' };
+  if (opp?.startType === 'GK') return { label: 'GK', fill: '#1e3a5f', text: '#8ab8dd' };
+  if (opp?.startType === 'MID') return { label: 'MID', fill: '#2a1a4a', text: '#b299d9' };
+  if (opp?.isCounterAttack) return { label: 'CA', fill: '#3a1a1a', text: '#e08080' };
+  return { label: opp?.startType || 'DEF', fill: '#1a3a1a', text: '#79bb79' };
+}
+
+function fullViewStepStyle(step) {
+  if (step?.isPenalty || ['SHOT'].includes(step?.stepType)) return { fill: '#3a2a00', text: '#e0ac4a' };
+  if (['SP_PASS', 'SP_DUEL'].includes(step?.stepType)) return { fill: '#002a3a', text: '#5cbdd9' };
+  if (['FK_SHOT', 'FK_PASS', 'FK_DUEL'].includes(step?.stepType)) return { fill: '#3a1a00', text: '#e08a4a' };
+  if (step?.stepType === 'START_PASS') return { fill: '#1e3a5f', text: '#8ab8dd' };
+  return { fill: '#1a2540', text: '#9fb0c4' };
+}
+
+function renderFullViewOpportunityList(x, y, width, height) {
+  const entries = (_match?.opportunities || [])
+    .map((opp, index) => ({ opp, index }))
+    .filter(({ opp }) => _teamFilter === 'both' || opp.teamSide === _teamFilter);
+  const pinPosition = entries.findIndex(entry => entry.index === _pinnedIdx);
+  const pinnedEntry = pinPosition >= 0 ? entries[pinPosition] : null;
+  const shownSteps = Math.min(pinnedEntry?.opp?.steps?.length || 0, 10);
+  const extraStepLine = (pinnedEntry?.opp?.steps?.length || 0) > shownSteps ? 20 : 0;
+  const detailHeight = pinnedEntry ? shownSteps * 27 + extraStepLine + 8 : 0;
+  const maxRows = Math.max(3, Math.floor((height - detailHeight - 42) / 31));
+  let start = pinPosition >= 0 ? Math.max(0, pinPosition - 5) : 0;
+  let end = Math.min(entries.length, start + maxRows);
+  start = Math.max(0, end - maxRows);
+  const topOmitted = start;
+  const bottomOmitted = entries.length - end;
+  let cursor = y;
+  let svg = `<g data-export-section="opportunity-list">`;
+  if (topOmitted) {
+    svg += `<text x="${x + 14}" y="${cursor + 15}" fill="#5a6f8c" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">… ${topOmitted} earlier opportunities</text>`;
+    cursor += 20;
+  }
+  entries.slice(start, end).forEach(({ opp, index }) => {
+    const pinned = index === _pinnedIdx;
+    const sideColor = opp.teamSide === 'home' ? HC : AC;
+    const outcomeColor = OUT_COL[opp.finalOutcome] || '#8a9ab0';
+    const startStyle = fullViewStartStyle(opp);
+    const score = `${opp.scoreAfter?.home ?? 0}–${opp.scoreAfter?.away ?? 0}`;
+    if (pinned) {
+      svg += `<rect x="${x + 1}" y="${cursor}" width="${width - 2}" height="30" fill="#122139" stroke="#e8c468" stroke-opacity=".45"/>`;
+    }
+    svg += `<rect x="${x}" y="${cursor}" width="2" height="30" fill="${pinned ? sideColor : 'transparent'}"/>` +
+      `<text x="${x + 35}" y="${cursor + 20}" text-anchor="end" fill="${opp.hasGoal ? GOLD : sideColor}" font-size="14" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(`${opp.minute ?? '?'}'`)}</text>` +
+      renderFullViewMiniChain(opp, x + 55, cursor + 15) +
+      `<rect x="${x + 132}" y="${cursor + 6}" width="54" height="18" rx="2" fill="${startStyle.fill}" stroke="${startStyle.text}" stroke-opacity=".5"/>` +
+      `<text x="${x + 159}" y="${cursor + 19}" text-anchor="middle" fill="${startStyle.text}" font-size="10" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(truncateDisplay(startStyle.label, 8))}</text>` +
+      `<text x="${x + 202}" y="${cursor + 20}" fill="${outcomeColor}" font-size="13" font-weight="600" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(truncateDisplay(OUT_LBL[opp.finalOutcome] || opp.finalOutcome || '', 18))}</text>` +
+      (pinned ? `<text x="${x + width - 72}" y="${cursor + 20}" text-anchor="end" fill="#e8c468" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">PINNED ${index + 1}</text>` : '') +
+      `<text x="${x + width - 12}" y="${cursor + 20}" text-anchor="end" fill="${opp.hasGoal ? GOLD : '#8a9ab0'}" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(score)}</text>` +
+      `<line x1="${x}" y1="${cursor + 30}" x2="${x + width}" y2="${cursor + 30}" stroke="#0f1e35"/>`;
+    cursor += 31;
+
+    if (!pinned) return;
+    const steps = opp.steps.slice(0, shownSteps);
+    steps.forEach(step => {
+      const summary = exportStepSummary(step);
+      const style = fullViewStepStyle(step);
+      const opacity = summary.isCA ? '.72' : '1';
+      const combined = [summary.route, summary.metrics].filter(Boolean).join(' · ');
+      svg += `<g opacity="${opacity}">` +
+        `<rect x="${x}" y="${cursor}" width="${width}" height="26" fill="#070d1b"/>` +
+        `<rect x="${x + 34}" y="${cursor + 4}" width="88" height="18" rx="2" fill="${style.fill}" stroke="${style.text}" stroke-opacity=".45"/>` +
+        `<text x="${x + 78}" y="${cursor + 17}" text-anchor="middle" fill="${style.text}" font-size="9" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(summary.label)}</text>` +
+        `<text x="${x + 132}" y="${cursor + 18}" fill="#cdd6e5" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(truncateDisplay(combined, 53))}</text>` +
+        `<text x="${x + width - 12}" y="${cursor + 18}" text-anchor="end" fill="${OUT_COL[step.outcome] || '#8a9ab0'}" font-size="10" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(summary.outcome)}</text>` +
+        `</g>`;
+      cursor += 27;
+    });
+    if (opp.steps.length > shownSteps) {
+      svg += `<text x="${x + 132}" y="${cursor + 14}" fill="#5a6f8c" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">… ${opp.steps.length - shownSteps} more chain steps</text>`;
+      cursor += 20;
+    }
+    cursor += 8;
+  });
+  if (bottomOmitted && cursor + 18 <= y + height) {
+    svg += `<text x="${x + 14}" y="${cursor + 15}" fill="#5a6f8c" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">… ${bottomOmitted} later opportunities</text>`;
+  }
+  return `${svg}</g>`;
+}
+
+// Static timeline strip for the full-view JPG — same marker data and lane logic as the
+// interactive strip, but plain shapes only (no CSS classes, animation, or handlers) so
+// the export stays a self-contained SVG. The pinned possession's marker gets a ring.
+function renderExportTimeline(x, y, width, height) {
+  const pad = 16;
+  const axisY = y + Math.round(height * 0.52);
+  const markers = tlAssignLanes(
+    timelineMarkerGeometry(width, pad).map(m => ({ ...m, x: x + m.x })),
+    axisY, 14, 6);
+  const mono = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  let svg = `<g data-export-section="timeline">`;
+  svg += `<line x1="${x + pad}" y1="${axisY}" x2="${x + width - pad}" y2="${axisY}" stroke="#1e2c47" stroke-width="2"/>`;
+  const htX = x + pad + 0.5 * (width - pad * 2);
+  svg += `<line x1="${htX}" y1="${y + 4}" x2="${htX}" y2="${y + height - 10}" stroke="#3a4a6a" stroke-width="1" stroke-dasharray="3,3"/>`;
+  const ht = htScoreLabel(_match);
+  if (ht) svg += `<text x="${htX}" y="${y + 10}" text-anchor="middle" font-size="8" fill="#8a9ab0" font-family="${mono}">${escapeXmlText(ht)}</text>`;
+  svg += `<text x="${x + pad}" y="${y + height - 1}" font-size="9" fill="#5a6f8c" font-family="${mono}">0'</text>`;
+  svg += `<text x="${x + width / 2}" y="${y + height - 1}" text-anchor="middle" font-size="9" fill="#5a6f8c" font-family="${mono}">45'</text>`;
+  svg += `<text x="${x + width - pad}" y="${y + height - 1}" text-anchor="end" font-size="9" fill="#5a6f8c" font-family="${mono}">90'</text>`;
+  const plain = markers.filter(m => !m.hasGoal);
+  const goals = markers.filter(m => m.hasGoal);
+  [...plain, ...goals].forEach(m => {
+    const fill = m.hasGoal ? GOLD : m.col;
+    if (m.setPiece) svg += `<circle cx="${m.x}" cy="${m.y}" r="${m.r + 2}" fill="none" stroke="${fill}" stroke-width="1" opacity=".45"/>`;
+    if (m.idx === _pinnedIdx) svg += `<circle cx="${m.x}" cy="${m.y}" r="${m.r + 3.5}" fill="none" stroke="#e4e9f5" stroke-width="1.5"/>`;
+    svg += `<circle cx="${m.x}" cy="${m.y}" r="${m.r}" fill="${fill}" opacity=".9"/>`;
+    if (m.hasGoal) svg += `<text x="${m.x}" y="${m.y}" text-anchor="middle" dominant-baseline="central" font-size="${m.r + 3}">⚽</text>`;
+  });
+  return `${svg}</g>`;
+}
+
+function scorerGroupText(entries) {
+  return entries.slice(0, 2).map(entry => {
+    const player = truncateDisplay(entry.name, 48).trim().split(/\s+/).filter(Boolean).at(-1) || '?';
+    const minutes = entry.mins.map(item => `${item.minute}'${item.isPenalty ? ' pen' : ''}`).join(', ');
+    return `${player} (${minutes})`;
+  }).join(' · ');
+}
+
+function renderFullViewLeftColumn() {
+  const homeTeam = truncateDisplay(_match.meta?.homeTeam || _currentScrape.homeTeam || 'Home', 28);
+  const awayTeam = truncateDisplay(_match.meta?.awayTeam || _currentScrape.awayTeam || 'Away', 28);
+  const finalScore = _match.meta?.finalScore;
+  const score = finalScore ? `${finalScore.home ?? 0} – ${finalScore.away ?? 0}` : 'vs';
+  const scrapedAt = Number.isFinite(_currentScrape.scrapedAt)
+    ? new Date(_currentScrape.scrapedAt).toLocaleTimeString()
+    : 'unknown';
+  const scorers = buildScorers(_match);
+  const scorerGroups = groupByPlayer(scorers, item => item.scorer);
+  const assistGroups = groupByPlayer(scorers.filter(item => item.assist?.name), item => item.assist);
+  const homeScorers = scorerGroupText(scorerGroups.filter(item => item.teamSide === 'home'));
+  const awayScorers = scorerGroupText(scorerGroups.filter(item => item.teamSide === 'away'));
+  const homeAssists = scorerGroupText(assistGroups.filter(item => item.teamSide === 'home'));
+  const awayAssists = scorerGroupText(assistGroups.filter(item => item.teamSide === 'away'));
+  const h = _match.opportunities.filter(item => item.teamSide === 'home').length;
+  const a = _match.opportunities.filter(item => item.teamSide === 'away').length;
+  const g = _match.opportunities.filter(item => item.hasGoal).length;
+  const pill = (x, width, label, filter) => {
+    const active = _teamFilter === filter;
+    return `<rect x="${x}" y="214" width="${width}" height="24" rx="12" fill="${active ? '#1a2540' : 'transparent'}" stroke="${active ? '#4a5a7a' : '#2a3a5a'}"/>` +
+      `<text x="${x + width / 2}" y="230" text-anchor="middle" fill="${active ? '#e4e9f5' : '#8a9ab0'}" font-size="11" font-weight="${active ? '700' : '400'}" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(label)}</text>`;
+  };
+
+  return `<g data-export-section="left-workspace">` +
+    `<rect x="0" y="0" width="600" height="1080" fill="#090f1e"/>` +
+    `<text x="300" y="17" text-anchor="middle" fill="#5a6f8c" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" letter-spacing="1">scraped ${escapeXmlText(scrapedAt)}</text>` +
+    `<text x="10" y="45" fill="${HC}" font-size="14" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(homeTeam)}</text>` +
+    `<text x="300" y="45" text-anchor="middle" fill="#e4e9f5" font-size="20" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" letter-spacing="3">${escapeXmlText(score)}</text>` +
+    `<text x="590" y="45" text-anchor="end" fill="${AC}" font-size="14" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(awayTeam)}</text>` +
+    `<text x="10" y="68" fill="${HC}" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(truncateDisplay(homeScorers, 48))}</text>` +
+    `<text x="590" y="68" text-anchor="end" fill="${AC}" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(truncateDisplay(awayScorers, 48))}</text>` +
+    `<text x="10" y="88" fill="#8a9ab0" font-size="10" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(truncateDisplay(homeAssists ? `Assists: ${homeAssists}` : '', 52))}</text>` +
+    `<text x="590" y="88" text-anchor="end" fill="#8a9ab0" font-size="10" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(truncateDisplay(awayAssists ? `Assists: ${awayAssists}` : '', 52))}</text>` +
+    `<line x1="10" y1="104" x2="590" y2="104" stroke="#1a2540"/>` +
+    `<text x="10" y="130" fill="#9fb0c4" font-size="14" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">FW ANALYSER · LOCAL</text>` +
+    `<text x="590" y="130" text-anchor="end" fill="#5a6f8c" font-size="9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">SESSION-ONLY · FULL VIEW JPG</text>` +
+    `<line x1="0" y1="145" x2="600" y2="145" stroke="#1a2540"/>` +
+    `<text x="18" y="177" fill="#e4e9f5" font-size="12" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">OPPORTUNITIES</text>` +
+    `<text x="132" y="177" fill="#8a9ab0" font-size="12" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">STATISTICS</text>` +
+    `<text x="230" y="177" fill="#8a9ab0" font-size="12" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">NARRATIVE</text>` +
+    `<text x="320" y="177" fill="#8a9ab0" font-size="12" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">TELEMETRY</text>` +
+    `<line x1="10" y1="193" x2="112" y2="193" stroke="${HC}" stroke-width="2"/>` +
+    `<line x1="0" y1="194" x2="600" y2="194" stroke="#1a2540"/>` +
+    pill(10, 82, `Both (${_match.opportunities.length})`, 'both') +
+    pill(100, 92, `Home (${h})`, 'home') +
+    pill(200, 92, `Away (${a})`, 'away') +
+    `<text x="590" y="230" text-anchor="end" fill="#5a6f8c" font-size="10" font-family="ui-sans-serif, system-ui, sans-serif">${g} goal${g === 1 ? '' : 's'} · pinned detail shown</text>` +
+    `<line x1="0" y1="246" x2="600" y2="246" stroke="#1a2540"/>` +
+    renderExportTimeline(0, 250, 600, 58) +
+    `<line x1="0" y1="312" x2="600" y2="312" stroke="#1a2540"/>` +
+    renderFullViewOpportunityList(0, 316, 600, 698) +
+    `<line x1="0" y1="1018" x2="600" y2="1018" stroke="#1a2540"/>` +
+    `<circle cx="12" cy="1037" r="4" fill="${HC}"/><text x="22" y="1041" fill="#8a9ab0" font-size="10" font-family="ui-sans-serif, system-ui, sans-serif">HOME</text>` +
+    `<circle cx="72" cy="1037" r="4" fill="${AC}"/><text x="82" y="1041" fill="#8a9ab0" font-size="10" font-family="ui-sans-serif, system-ui, sans-serif">AWAY</text>` +
+    `<circle cx="132" cy="1037" r="4" fill="${CLR}"/><text x="142" y="1041" fill="#8a9ab0" font-size="10" font-family="ui-sans-serif, system-ui, sans-serif">CLEARED</text>` +
+    `<circle cx="222" cy="1037" r="4" fill="${GOLD}"/><text x="232" y="1041" fill="#8a9ab0" font-size="10" font-family="ui-sans-serif, system-ui, sans-serif">GOAL</text>` +
+    `<circle cx="282" cy="1037" r="4" fill="#9aa5b5"/><text x="292" y="1041" fill="#8a9ab0" font-size="10" font-family="ui-sans-serif, system-ui, sans-serif">SAVED</text>` +
+    `<text x="10" y="1063" fill="#5a6f8c" font-size="10" font-family="ui-sans-serif, system-ui, sans-serif">┄ DASHED = COUNTER / RESTART · PK = PENALTY SPOT</text>` +
+    `</g>`;
+}
+
+function fullViewRouteSections(opp) {
+  return getPossessionPaths(opp).map(path => {
+    const chain = summarizePath(path);
+    const rows = [];
+    if (chain.sP && chain.mP) rows.push({
+      route: `${chain.sName ? exportPersonLabel({ name: chain.sName, position: chain.sP }) : chain.sP} → ${chain.mName ? exportPersonLabel({ name: chain.mName, position: chain.mP }) : chain.mP}`,
+      type: 'Start', quality: chain.sQ,
+    });
+    if (chain.pbP && chain.rP) rows.push({
+      route: `${chain.pbName ? exportPersonLabel({ name: chain.pbName, position: chain.pbP }) : chain.pbP} → ${chain.rName ? exportPersonLabel({ name: chain.rName, position: chain.rP }) : chain.rP}`,
+      type: chain.isLongBall ? 'Long Ball' : 'Mid Action', quality: chain.pbQ,
+    });
+    if (chain.shotQ) rows.push({
+      route: `${chain.shName ? exportPersonLabel({ name: chain.shName, position: chain.shP }) : chain.shP || '?'} → ${chain.gkName ? exportPersonLabel({ name: chain.gkName, position: 'GK' }) : 'GK'}`,
+      type: chain.directShot ? 'Mid Action' : 'PB Action', quality: chain.shotQ,
+    });
+    return {
+      kind: path.kind,
+      side: path.side,
+      team: path.side === 'home' ? _match.meta?.homeTeam : _match.meta?.awayTeam,
+      rows,
+    };
+  }).filter(section => section.rows.length);
+}
+
+function renderFullViewRightColumn(opp) {
+  const x = 1530, width = 380;
+  const sections = opp ? fullViewRouteSections(opp) : [];
+  const routeCount = sections.reduce((sum, section) => sum + section.rows.length, 0);
+  const detailHeight = opp
+    ? Math.max(110, Math.min(310, 48 + sections.length * 27 + routeCount * 25))
+    : 138;
+  let chain = `<g data-export-section="chain-detail">` +
+    `<rect x="${x}" y="10" width="${width}" height="${detailHeight}" rx="7" fill="#040912" fill-opacity=".95" stroke="#1a2540"/>` +
+    `<text x="${x + 12}" y="34" fill="#8a9ab0" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" letter-spacing="2">CHAIN DETAIL</text>`;
+  let cursor = 52;
+  if (!opp) {
+    chain += `<text x="${x + 12}" y="78" fill="#9fb0c4" font-size="13" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">No possession pinned.</text>` +
+      `<text x="${x + 12}" y="102" fill="#5a6f8c" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">Pin a possession to include its paths</text>` +
+      `<text x="${x + 12}" y="120" fill="#5a6f8c" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">and narrative in this full-view export.</text>`;
+  } else if (!sections.length) {
+    chain += `<text x="${x + 12}" y="78" fill="#9fb0c4" font-size="13" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">No bounded route summary available.</text>` +
+      `<text x="${x + 12}" y="102" fill="#5a6f8c" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">The source narrative remains below.</text>`;
+  } else {
+    sections.forEach(section => {
+      const color = section.side === 'home' ? HC : AC;
+      const label = section.kind === 'counterattack' ? 'COUNTER PATH' : 'STARTING PATH';
+      chain += `<text x="${x + 12}" y="${cursor}" fill="${color}" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" letter-spacing="1">${escapeXmlText(`${label} · ${truncateDisplay(section.team || section.side, 28)}`)}</text>` +
+        `<line x1="${x + 12}" y1="${cursor + 7}" x2="${x + width - 12}" y2="${cursor + 7}" stroke="${color}" stroke-opacity=".35"/>`;
+      cursor += 25;
+      section.rows.forEach(row => {
+        chain += `<text x="${x + 12}" y="${cursor}" fill="${color}" font-size="12" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(truncateDisplay(row.route, 39))}</text>` +
+          `<text x="${x + width - 48}" y="${cursor}" text-anchor="end" fill="#8a9ab0" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(row.type)}</text>` +
+          `<text x="${x + width - 12}" y="${cursor}" text-anchor="end" fill="${row.quality ? tierColor(qualityLabel(row.quality)) : '#8a9ab0'}" font-size="12" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(row.quality ?? '')}</text>`;
+        cursor += 24;
+      });
+    });
+  }
+  chain += `</g>`;
+
+  const narrativeY = 20 + detailHeight;
+  const narrativeHeight = 1050 - narrativeY;
+  const maxNarrativeLines = Math.max(4, Math.floor((narrativeHeight - 48) / 19));
+  const narrativeLines = [];
+  for (const rawLine of opp?.rawLines || []) {
+    const heading = /^(?:Minute\b|\[[0-9]+-[0-9]+\]$|Opportunity for\b|Midfield$|Penalty Box$|Goal Attempt$|Counter attack$|Free Kick$|Corner$)/i.test(String(rawLine).trim());
+    const color = heading ? (/^(?:Counter attack|Free Kick|Corner)/i.test(String(rawLine).trim()) ? AC : '#9fb0c4') : '#cdd6e5';
+    for (const line of wrapExportText(rawLine, 48, 3)) {
+      if (narrativeLines.length >= maxNarrativeLines) break;
+      narrativeLines.push({ line, color });
+    }
+    if (narrativeLines.length >= maxNarrativeLines) break;
+  }
+  if (opp?.rawLines?.length && narrativeLines.length >= maxNarrativeLines) {
+    narrativeLines[narrativeLines.length - 1] = { line: '… narrative continues', color: '#5a6f8c' };
+  }
+  if (!narrativeLines.length) {
+    narrativeLines.push({
+      line: opp ? 'No narrative lines were available for this possession.' : 'Pin a possession to show its narrative.',
+      color: '#5a6f8c',
+    });
+  }
+  const narrativeText = narrativeLines.map(({ line, color }, index) =>
+    `<text x="${x + 12}" y="${narrativeY + 34 + index * 19}" fill="${color}" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(line)}</text>`
+  ).join('');
+  return chain + `<g data-export-section="narrative">` +
+    `<rect x="${x}" y="${narrativeY + 8}" width="${width}" height="${narrativeHeight - 8}" rx="7" fill="#050b14" fill-opacity=".95" stroke="#1a2540"/>` +
+    narrativeText + `</g>`;
+}
+
+function buildFullViewExportSvg() {
+  const { width, height } = exportDimensions('full-view');
+  const pinned = Number.isSafeInteger(_pinnedIdx) ? _match.opportunities[_pinnedIdx] : null;
+  const visibleOpps = _match.opportunities.filter(opp =>
+    _teamFilter === 'both' || opp.teamSide === _teamFilter);
+  const homeData = buildBaseFlow(visibleOpps, 'home');
+  const awayData = buildBaseFlow(visibleOpps, 'away');
+  const showHome = _teamFilter !== 'away' || visibleOpps.some(opp =>
+    getPossessionPaths(opp).some(path => path.side === 'home'));
+  const showAway = _teamFilter !== 'home' || visibleOpps.some(opp =>
+    getPossessionPaths(opp).some(path => path.side === 'away'));
+  const homeFlow = showHome ? renderBaseFlow(homeData.edgeCounts, homeData.nodeCounts, 'home') : '';
+  const awayFlow = showAway ? renderBaseFlow(awayData.edgeCounts, awayData.nodeCounts, 'away') : '';
+  const highlight = pinned ? renderPossessionHighlight(pinned) : '';
+  const flowOpacity = pinned ? '.15' : '1';
+  const viewLabel = pinned ? `PINNED POSSESSION ${_pinnedIdx + 1}` : 'WHOLE MATCH';
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" data-export-scope="full-view">` +
+    `<rect width="${width}" height="${height}" fill="#060d18"/>` +
+    renderArrowDefs() +
+    renderFullViewLeftColumn() +
+    `<line x1="600" y1="0" x2="600" y2="1080" stroke="#1a2540"/>` +
+    `<text x="1060" y="31" text-anchor="middle" fill="#9fb0c4" font-size="13" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" letter-spacing="2">FULL ANALYSER VIEW · ${escapeXmlText(viewLabel)}</text>` +
+    `<text x="1060" y="52" text-anchor="middle" fill="#5a6f8c" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(_teamFilter.toUpperCase())} STARTING OPPORTUNITIES · JPG PERSISTS AFTER CLEAR</text>` +
+    `<g transform="translate(775 65) scale(1.14)">${renderPitchOutline()}` +
+      `<g opacity="${flowOpacity}">${homeFlow}${awayFlow}</g>${highlight}</g>` +
+    renderFullViewRightColumn(pinned) +
+    `<text x="1060" y="1065" text-anchor="middle" fill="#5a6f8c" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">Paired paths use the report parser’s existing CA boundary; no new analysis formula is applied.</text>` +
+    `</svg>`;
+}
+
+function assertSelfContainedExportSvg(svg) {
+  const svgWithoutFixedUrls = svg
+    .replace(/url\(#fw-arrow-(?:home|away|goal|neutral|intercept)\)/g, '');
+  if (svg.length > 1_000_000 || /<(?:foreignObject|image)\b|<(?!svg\b)[^>]+\b(?:xlink:)?href\s*=|<[^>]+\b(?:style|fill|stroke|filter|mask|clip-path)="[^"]*\burl\s*\(/i.test(svgWithoutFixedUrls)) {
+    throw new Error('EXPORT_SVG_INVALID: The local presentation did not pass its self-contained SVG check.');
+  }
+}
+
+function buildExportSvg(scope) {
+  if (!_match?.opportunities?.length || !_currentScrape?.url) {
+    throw new Error('NO_EXPORTABLE_MATCH: Scrape a valid match before exporting.');
+  }
+  if (!['full-view', 'overview', 'possession'].includes(scope)) {
+    throw new Error('EXPORT_SVG_INVALID: Choose a valid export scope.');
+  }
+  if (scope === 'full-view') {
+    const fullViewSvg = buildFullViewExportSvg();
+    assertSelfContainedExportSvg(fullViewSvg);
+    return fullViewSvg;
+  }
+  const opp = scope === 'possession' ? _match.opportunities[_pinnedIdx] : null;
+  if (scope === 'possession' && !opp) {
+    throw new Error('NO_PINNED_POSSESSION: Click a possession before exporting it.');
+  }
+
+  const fs = _match.meta?.finalScore;
+  const score = fs ? `${fs.home ?? 0} – ${fs.away ?? 0}` : 'vs';
+  const homeTeam = truncateDisplay(_match.meta?.homeTeam || _currentScrape.homeTeam || 'Home', 20);
+  const awayTeam = truncateDisplay(_match.meta?.awayTeam || _currentScrape.awayTeam || 'Away', 20);
+  const homeFlow = renderBaseFlow(_hFlowData?.edgeCounts || safeDict(), _hFlowData?.nodeCounts || safeDict(), 'home');
+  const awayFlow = renderBaseFlow(_aFlowData?.edgeCounts || safeDict(), _aFlowData?.nodeCounts || safeDict(), 'away');
+  const highlight = opp ? renderPossessionHighlight(opp) : '';
+  const flowOpacity = opp ? '.16' : '1';
+  const summary = exportSummaryLines(scope, opp).map(([label, value], index) => {
+    const y = 335 + index * 58;
+    return `<text x="790" y="${y}" fill="#71839b" font-size="19" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" letter-spacing="1">${escapeXmlText(label)}</text>` +
+      `<text x="790" y="${y + 26}" fill="#e4e9f5" font-size="25" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(truncateDisplay(value, 42))}</text>`;
+  }).join('');
+
+  const { width, height } = exportDimensions(scope);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
+    `<rect width="${width}" height="${height}" fill="#060d18"/>` +
+    renderArrowDefs() +
+    `<text x="80" y="78" fill="#8a9ab0" font-size="22" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" letter-spacing="4">FINALWHISTLE MATCH ANALYSER · LOCAL</text>` +
+    `<text x="80" y="135" fill="${HC}" font-size="30" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(homeTeam)}</text>` +
+    `<text x="800" y="135" text-anchor="middle" fill="#e4e9f5" font-size="38" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(score)}</text>` +
+    `<text x="1520" y="135" text-anchor="end" fill="${AC}" font-size="30" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(awayTeam)}</text>` +
+    `<line x1="80" y1="165" x2="1520" y2="165" stroke="#1a2540" stroke-width="2"/>` +
+    `<g transform="translate(90 210) scale(1.12)">${renderPitchOutline()}` +
+      `<g opacity="${flowOpacity}">${homeFlow}${awayFlow}</g>${highlight}</g>` +
+    `<rect x="750" y="235" width="770" height="700" rx="18" fill="#091321" stroke="#1a2540" stroke-width="2"/>` +
+    `<text x="790" y="290" fill="#9fb0c4" font-size="25" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">${scope === 'overview' ? 'MATCH OVERVIEW' : 'PINNED POSSESSION'}</text>` +
+    summary +
+    `<text x="80" y="1180" fill="#5a6f8c" font-size="17" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">Paired counter paths visualize the report parser’s existing CA boundary; no new match-analysis formula is applied.</text>` +
+    `</svg>`;
+
+  assertSelfContainedExportSvg(svg);
+  return svg;
+}
+
+async function createExportJpeg(scope) {
+  const svg = buildExportSvg(scope);
+  const { width, height } = exportDimensions(scope);
+  const filename = buildExportFilename(
+    _currentScrape.url,
+    scope,
+    scope === 'possession' || (scope === 'full-view' && Number.isSafeInteger(_pinnedIdx))
+      ? _pinnedIdx
+      : null,
+  );
+  const svgUrl = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }));
   try {
-    const data = await chrome.runtime.sendMessage({ type: 'SCRAPE_PAGE' });
-    render(data);
-    $('status').textContent = data.ok ? 'OK' : `${data.errors?.length||0} error(s)`;
-  } catch(e) {
-    $('errors').innerHTML = `<div class="err-banner">Error: ${escapeHtml(e.message)}</div>`;
-    $('status').textContent = 'Error';
-  } finally { $('btn-scrape').disabled = false; }
+    const image = new Image();
+    image.src = svgUrl;
+    try { await image.decode(); }
+    catch { throw new Error('EXPORT_RASTER_FAILED: Chrome could not decode the local SVG presentation.'); }
+    if (image.naturalWidth !== width || image.naturalHeight !== height) {
+      throw new Error('EXPORT_RASTER_FAILED: The local presentation has unexpected dimensions.');
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d', { alpha: false });
+    if (!context) throw new Error('EXPORT_RASTER_FAILED: A local canvas could not be created.');
+    context.fillStyle = '#060d18';
+    context.fillRect(0, 0, width, height);
+    context.drawImage(image, 0, 0, width, height);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.92));
+    if (!blob || blob.type !== 'image/jpeg' || blob.size < 1_000 || blob.size > EXPORT_MAX_BYTES) {
+      throw new Error('EXPORT_ENCODING_FAILED: Chrome did not create a bounded JPG.');
+    }
+    return { blob, filename, svg };
+  } finally {
+    URL.revokeObjectURL(svgUrl);
+  }
+}
+
+async function saveJpg() {
+  const scope = $('export-scope').value;
+  $('btn-save-jpg').disabled = true;
+  $('export-scope').disabled = true;
+  $('status').textContent = 'Building JPG…';
+  try {
+    const { blob, filename } = await createExportJpeg(scope);
+    const jpegUrl = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = jpegUrl;
+      anchor.download = filename;
+      anchor.hidden = true;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    } finally {
+      URL.revokeObjectURL(jpegUrl);
+    }
+    $('status').textContent = 'JPG download started';
+  } catch (error) {
+    $('status').textContent = 'Export failed';
+    showErrors([String(error?.message || 'EXPORT_FAILED: The JPG could not be created.')]);
+  } finally {
+    updateExportControls();
+  }
+}
+
+function resetViewer(message = 'Scrape a match to begin') {
+  _hoveredIdx = null;
+  _pinnedIdx = null;
+  _teamFilter = 'both';
+  _match = null;
+  _currentScrape = null;
+  _statusEvents = null;
+  _statusCache.clear();
+  $('errors').replaceChildren();
+  $('meta-bar').replaceChildren();
+  $('meta-bar').style.display = 'none';
+  $('opp-summary').replaceChildren();
+  $('opp-summary').style.display = 'none';
+  $('tabs').style.display = 'none';
+  const noData = document.createElement('div');
+  noData.className = 'no-data';
+  noData.textContent = message;
+  $('opp-list').replaceChildren(noData);
+  $('timeline-wrap').style.display = 'none';
+  $('timeline-wrap').replaceChildren();
+  $('raw-narrative-box').textContent = '';
+  $('raw-telemetry-box').textContent = '';
+  $('panel-stats').replaceChildren();
+  $('panel-phases').replaceChildren();
+  $('panel-squad').replaceChildren();
+  _hFlowData = null;
+  _aFlowData = null;
+  buildBasePitch();
+  $('pass-summary').style.display = 'none';
+  $('pass-summary').replaceChildren();
+  $('raw-panel').style.display = 'none';
+  $('raw-text').textContent = '';
+  $('export-scope').value = 'full-view';
+  updateExportControls();
+}
+
+async function sendFlow(type) {
+  if (!_hasRuntime || !_flowId || !_flowNonce) {
+    throw new Error('NO_FLOW: Open a FinalWhistle match report and click the extension toolbar icon.');
+  }
+  const raw = await chrome.runtime.sendMessage({
+    version: CONTRACT_VERSION,
+    type,
+    flowId: _flowId,
+    nonce: _flowNonce,
+  });
+  const response = validateWorkerResponse(raw, _boundUrl);
+  if (!response.ok) {
+    const error = new Error(response.error.message);
+    error.code = response.error.code;
+    throw error;
+  }
+  return response;
+}
+
+async function performFlow(type, busyLabel) {
+  $('status').textContent = busyLabel;
+  $('btn-scrape').disabled = true;
+  $('btn-load').disabled = true;
+  try {
+    const response = await sendFlow(type);
+    render(response.result);
+    $('status').textContent = response.result.ok
+      ? (type === 'FLOW_GET' ? 'Loaded' : 'OK')
+      : `${response.result.errors.length} error(s)`;
+  } catch (error) {
+    showErrors([String(error?.message || 'The session flow failed.')]);
+    $('status').textContent = error?.code === 'EXPIRED_FLOW' ? 'Expired' : 'Error';
+  } finally {
+    $('btn-scrape').disabled = false;
+    $('btn-load').disabled = false;
+  }
+}
+
+$('btn-scrape').addEventListener('click', () => {
+  void performFlow('FLOW_SCRAPE', 'Scraping…');
 });
 
-$('btn-load').addEventListener('click', async () => {
-  const s = await chrome.storage.local.get('lastScrape');
-  if (s.lastScrape) { render(s.lastScrape); $('status').textContent = 'Loaded'; }
-  else $('status').textContent = 'Nothing stored';
+$('btn-load').addEventListener('click', () => {
+  void performFlow('FLOW_GET', 'Loading…');
 });
+
+$('btn-whole').addEventListener('click', () => {
+  _hoveredIdx = null;
+  _pinnedIdx = null;
+  document.querySelectorAll('.step-block').forEach(block => block.classList.remove('open'));
+  refreshPossessionFocus();
+});
+
+$('export-scope').addEventListener('change', updateExportControls);
+$('btn-save-jpg').addEventListener('click', () => { void saveJpg(); });
 
 $('btn-clear').addEventListener('click', async () => {
-  await chrome.storage.local.remove('lastScrape');
-  _match = null;
-  $('status').textContent = 'Cleared';
-  ['errors','meta-bar','opp-summary','timeline-wrap'].forEach(id => { const e=$( id); if(e){ e.innerHTML=''; e.style.display=''; }});
-  $('tabs').style.display = 'none';
-  $('opp-list').innerHTML = '<div class="no-data">Scrape a match to begin</div>';
-  _hFlowData = null; _aFlowData = null;
-  buildBasePitch();
-});
-
-// Open a FinalWhistle tab (focusing one if it's already open) plus a second, blank
-// analyser tab — so a different match can be picked over there and scraped into its
-// own tab, side by side with this one, without touching what's currently on screen
-// here. The new tab deliberately does NOT auto-load from storage (see the ?fresh=1
-// branch below) — storage.local's "lastScrape" is a single shared slot, and loading
-// it here would just show whatever this tab's own last scrape was.
-$('btn-new-tab').addEventListener('click', async () => {
-  const fwTabs = await chrome.tabs.query({ url: '*://*.finalwhistle.org/*' });
-  if (fwTabs.length) {
-    const mostRecent = mostRecentlyAccessed(fwTabs);
-    await chrome.tabs.update(mostRecent.id, { active: true });
-    await chrome.windows.update(mostRecent.windowId, { focused: true });
-  } else {
-    await chrome.tabs.create({ url: 'https://www.finalwhistle.org' });
+  try {
+    if (_hasRuntime && _flowId && _flowNonce) await sendFlow('FLOW_CLEAR');
+  } catch {
+    // The flow may already have expired. Local UI is still cleared safely.
   }
-  await chrome.tabs.create({ url: chrome.runtime.getURL('viewer.html') + '?fresh=1' });
+  resetViewer('Session data cleared. Return to the match report and click the toolbar icon for another scrape.');
+  $('status').textContent = 'Cleared';
+  $('btn-scrape').disabled = true;
+  $('btn-load').disabled = true;
 });
 
-// Launch behavior depends on how this tab was opened:
-//   ?autoscrape=1 — fresh launch via the toolbar icon (background.js) — clear any
-//                   previous scrape and pull in the current match immediately,
-//                   reusing the exact same flow as clicking Scrape by hand.
-//   ?fresh=1      — opened via "New Tab" above, for comparing a different match —
-//                   start blank and wait for the user to Scrape once ready.
-//   (neither)     — plain viewer.html (e.g. a reload) — auto-load the last scrape.
-const _launchParams = new URLSearchParams(location.search);
-if (_launchParams.get('autoscrape') === '1') {
-  chrome.storage.local.remove('lastScrape').then(() => $('btn-scrape').click());
-} else if (_launchParams.get('fresh') === '1') {
-  $('status').textContent = 'Pick a match on FinalWhistle, then Scrape';
-} else {
-  chrome.storage.local.get('lastScrape', ({lastScrape}) => {
-    if (lastScrape) { render(lastScrape); $('status').textContent = 'Loaded'; }
+$('btn-guide').addEventListener('click', () => {
+  showErrors([], [
+    'SAFE_WORKFLOW: Open a completed https://www.finalwhistle.org/en/match/{UUID} report, then click this extension\'s toolbar icon. Each viewer is bound to that one tab and match.',
+  ]);
+  $('status').textContent = 'How to use';
+});
+
+// Local rendering fixture hook. It is available only over file:// or the exact
+// loopback fixture origin and never in the chrome-extension:// production context.
+if (_isLocalFixture) {
+  globalThis.FWMatchAnalyserTest = Object.freeze({
+    render,
+    reset: resetViewer,
+    getMatch: () => _match,
+    getState: () => Object.freeze({ hoveredIdx: _hoveredIdx, pinnedIdx: _pinnedIdx }),
+    buildExportSvg,
+    createExportJpeg,
   });
+  $('status').textContent = 'Local fixture mode';
+} else if (_launchParams.get('state') === 'wrong-page') {
+  showErrors([
+    'WRONG_PAGE: Open a completed https://www.finalwhistle.org/en/match/{UUID} report, then click the extension toolbar icon. No page controls were clicked.',
+  ]);
+  $('status').textContent = 'Wrong page';
+  $('btn-scrape').disabled = true;
+  $('btn-load').disabled = true;
+} else if (_launchParams.get('state') === 'internal-error') {
+  showErrors(['SCRAPE_FAILURE: The analyser could not create a safe session flow. No page data was stored.']);
+  $('status').textContent = 'Error';
+  $('btn-scrape').disabled = true;
+  $('btn-load').disabled = true;
+} else if (_launchParams.get('autoscrape') === '1' && _flowId && _flowNonce) {
+  void performFlow('FLOW_SCRAPE', 'Scraping…');
+} else if (_flowId && _flowNonce) {
+  void performFlow('FLOW_GET', 'Loading…');
+} else {
+  showErrors([
+    'WRONG_PAGE: This viewer is not bound to a match. Open a completed match report and click the extension toolbar icon.',
+  ]);
+  $('status').textContent = 'No match bound';
+  $('btn-scrape').disabled = true;
+  $('btn-load').disabled = true;
 }

@@ -1,9 +1,12 @@
 {
   "name": "fw-match-analyser",
   "private": true,
-  "version": "0.2.6",
-  "description": "FinalWhistle Match Analyser browser extension",
+  "version": "0.6.0-local",
+  "description": "Hardened local FinalWhistle Match Analyser browser extension",
   "scripts": {
-    "test": "node --test parser.test.js viewer.test.js"
+    "test": "node --test parser.test.js security.test.js presentation.test.js",
+    "test:syntax": "node --check background.js && node --check contracts.js && node --check parser.js && node --check presentation.js && node --check scraper.js && node --check viewer.js && node --check presentation.test.js && node --check security.test.js && node --check test/static-audit.js && node --check test/fixtures/render-fixture.js",
+    "test:audit": "node test/static-audit.js",
+    "verify": "npm run test:syntax && npm test && npm run test:audit"
   }
 }

@@ -1,334 +1,250 @@
+'use strict';
+
 /**
- * FinalWhistle page scraper
+ * FinalWhistle match-report page scraper.
  *
- * Confirmed selectors:
- *   Team names      : h5 a.text-decoration-none (first=home, second=away)
- *   Telemetry btn   : button[title="Toggle Telemetry"]
- *   Telemetry body  : .telemetry-body  /  .telemetry-line
- *   Stats table     : table.match-stats-table
- *   Fast-forward    : button with bi-skip-end-fill icon (jumps to end of match)
- *   Narrative       : any element containing "Opportunity for" text (scan all)
+ * Runs only after a toolbar click grants activeTab access. It performs no
+ * network requests, reads no credentials/cookies/storage, and never clicks or
+ * changes the page. Playback, Telemetry, and Statistics remain explicit user
+ * actions on FinalWhistle itself.
  */
+(function installScraper(root) {
+  if (root.FWMatchAnalyserScraper?.version === 1) return;
 
-// Flip to true when debugging scraper selector matches — console.debug only shows up
-// with devtools' verbose log level on, so it stays out of the way normally. This used
-// to be pushed into result.warnings, which put a "matched tag=DIV len=22927" line in
-// the viewer's warning banner on every single successful scrape — confusing for anyone
-// reading it as an actual problem when it's just a diagnostic confirmation.
-const DEBUG = false;
-function debug(...args) { if (DEBUG) console.debug('[FW Analyser]', ...args); }
+  const { CONTRACT_VERSION, LIMITS, canonicalMatchUrl } = root.FWAnalyserContracts || {};
+  if (!canonicalMatchUrl || !LIMITS) throw new Error('Scraper contracts were not injected.');
 
-function fwScrape() {
-  const result = {
-    ok: false,
-    errors: [],
-    warnings: [],
-    narrative: null,
-    telemetry: null,
-    statistics: null,
-    homeTeam: null,
-    awayTeam: null,
-    url: location.href,
-    scrapedAt: Date.now(),
-  };
+  const SCRAPER_LIMITS = Object.freeze({
+    domNodes: 50_000,
+    pageTextChars: 2_000_000,
+    maxDomDepth: 200,
+    telemetryLines: 5_000,
+    statsRows: LIMITS.statisticRows,
+  });
 
-  // Report FF button miss from async step
-  if (window._fwFfMissed !== undefined) {
-    result.warnings.push('FF_BTN_NOT_FOUND — button icons on page: ' + (window._fwFfMissed || 'none'));
-    delete window._fwFfMissed;
+  class ScrapeError extends Error {
+    constructor(code, message) {
+      super(`${code}: ${message}`);
+      this.name = 'ScrapeError';
+      this.code = code;
+    }
   }
 
-  // ── 1. TEAM NAMES ─────────────────────────────────────────────────────────
-  const teamLinks = [...document.querySelectorAll('h5 a.text-decoration-none')];
-  if (teamLinks.length >= 2) {
-    result.homeTeam = teamLinks[0].textContent.trim();
-    result.awayTeam = teamLinks[1].textContent.trim();
-  } else {
-    result.errors.push('TEAMS_NOT_FOUND: expected two h5 a.text-decoration-none elements.');
+  function assertStringBudget(value, label, max) {
+    if (typeof value !== 'string') throw new ScrapeError('INVALID_DATA', `${label} is not text.`);
+    if (value.length > max) {
+      throw new ScrapeError('INPUT_LIMIT', `${label} exceeds the safe ${max.toLocaleString()}-character limit.`);
+    }
+    return value;
   }
 
-  // ── 2. NARRATIVE ─────────────────────────────────────────────────────────
-  // Strategy: scan every element in the page for one containing
-  // "Opportunity for" — prefer the most specific (deepest) match.
-  const narEl = findNarrativeElement();
-  if (narEl) {
-    const clone = narEl.cloneNode(true);
-    // Strip telemetry panel if nested inside the same container
-    clone.querySelectorAll('.telemetry-body, .telemetry-line, fw-match-telemetry').forEach(e => e.remove());
+  function inspectPageBudget() {
+    if (!document.body) throw new ScrapeError('WRONG_PAGE', 'The match report has no document body.');
+    const walker = document.createTreeWalker(
+      document.body,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    );
+    let nodes = 0;
+    let textChars = 0;
+    let node;
+    while ((node = walker.nextNode())) {
+      nodes += 1;
+      if (nodes > SCRAPER_LIMITS.domNodes) {
+        throw new ScrapeError('INPUT_LIMIT', `The page exceeds ${SCRAPER_LIMITS.domNodes.toLocaleString()} DOM nodes.`);
+      }
+      if (node.nodeType === Node.TEXT_NODE) {
+        textChars += node.nodeValue?.length || 0;
+        if (textChars > SCRAPER_LIMITS.pageTextChars) {
+          throw new ScrapeError(
+            'INPUT_LIMIT',
+            `The page exceeds ${SCRAPER_LIMITS.pageTextChars.toLocaleString()} characters of text.`,
+          );
+        }
+      }
+    }
+  }
+
+  function findNarrativeElement() {
+    const marker = 'Opportunity for';
+    const score = /\[\d+-\d+\]/;
+    let best = null;
+    let bestDepth = -1;
+
+    function visit(element, depth) {
+      if (depth > SCRAPER_LIMITS.maxDomDepth) {
+        throw new ScrapeError('INPUT_LIMIT', `The page exceeds the safe DOM depth of ${SCRAPER_LIMITS.maxDomDepth}.`);
+      }
+      let hasMarker = false;
+      let hasScore = false;
+      for (const child of element.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          const text = child.nodeValue || '';
+          if (!hasMarker && text.includes(marker)) hasMarker = true;
+          if (!hasScore && score.test(text)) hasScore = true;
+        } else if (child.nodeType === Node.ELEMENT_NODE) {
+          const childResult = visit(child, depth + 1);
+          hasMarker ||= childResult[0];
+          hasScore ||= childResult[1];
+        }
+      }
+      if (hasMarker && hasScore && depth > bestDepth) {
+        best = element;
+        bestDepth = depth;
+      }
+      return [hasMarker, hasScore];
+    }
+
+    visit(document.body, 0);
+    return best;
+  }
+
+  function extractNarrative() {
+    const element = findNarrativeElement();
+    if (!element) return null;
+    if ((element.textContent || '').length > LIMITS.narrativeChars) {
+      throw new ScrapeError(
+        'INPUT_LIMIT',
+        `Narrative exceeds ${LIMITS.narrativeChars.toLocaleString()} characters.`,
+      );
+    }
+
+    const clone = element.cloneNode(true);
+    clone.querySelectorAll('.telemetry-body, .telemetry-line, fw-match-telemetry')
+      .forEach(node => node.remove());
     clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
 
-    let raw = (clone.innerText || clone.textContent).trim();
-
-    // Normalise whitespace artifacts from Angular DOM rendering
-    raw = raw.split('\n').map(l => {
-      l = l.trimStart();
-      l = l.replace(/[ \t]{2,}/g, ' ');
-      l = l.trimEnd();
-      return l;
-    }).join('\n');
-
-    // Fix: score token directly followed by "Minute" — insert newline
+    let raw = (clone.innerText || clone.textContent || '').trim();
+    raw = raw.split('\n').map(line =>
+      line.trimStart().replace(/[ \t]{2,}/g, ' ').trimEnd()).join('\n');
     raw = raw.replace(/(\[\d+-\d+\])(Minute)/g, '$1\n$2');
-    // Fix: sentence end directly followed by "Minute" — insert newline
     raw = raw.replace(/(\.)( *Minute \d)/g, '$1\n$2');
-    // Remove blank lines (multiple consecutive newlines → single)
     raw = raw.replace(/\n{3,}/g, '\n\n');
-
-    result.narrative = raw;
-    debug('Narrative match', { tag: narEl.tagName, length: raw.length });
-  } else {
-    result.errors.push('NARRATIVE_NOT_FOUND: no element containing "Opportunity for" found. ' +
-      'The fast-forward button must be clicked first to render the full match report.');
+    return assertStringBudget(raw, 'Narrative', LIMITS.narrativeChars);
   }
 
-  // ── 3. TELEMETRY ─────────────────────────────────────────────────────────
-  result.telemetry = extractTelemetryFromDOM();
-  if (!result.telemetry) {
-    result.errors.push('TELEMETRY_NOT_FOUND: .telemetry-body missing — toggle button may not have been clicked.');
+  function extractTelemetry() {
+    const container = document.querySelector('.telemetry-body');
+    if (!container) return null;
+    const lines = [...container.querySelectorAll('.telemetry-line')];
+    if (!lines.length) return null;
+    if (lines.length > SCRAPER_LIMITS.telemetryLines) {
+      throw new ScrapeError('INPUT_LIMIT', `Telemetry exceeds ${SCRAPER_LIMITS.telemetryLines} rows.`);
+    }
+
+    const tokens = [];
+    for (const line of lines) {
+      const raw = assertStringBudget(line.textContent || '', 'Telemetry row', 1_000);
+      const minuteMatch = raw.match(/(\d+)'/);
+      if (!minuteMatch) continue;
+      const sideElement = line.querySelector('span.home, span.away');
+      const kindElement = line.querySelector('[class^="tele-"]');
+      if (!sideElement || !kindElement) continue;
+      const side = sideElement.classList.contains('home') ? 'H' : 'A';
+      const kind = assertStringBudget(kindElement.textContent.trim(), 'Telemetry kind', 80);
+      const valueElement = line.querySelector('[class^="denom"]');
+      const value = valueElement
+        ? assertStringBudget(valueElement.textContent.trim(), 'Telemetry value', 40)
+        : null;
+      tokens.push(value !== null
+        ? `${minuteMatch[1]}' - ${side} - ${kind} - (${value})`
+        : `${minuteMatch[1]}' - ${side} - ${kind}`);
+    }
+    const result = tokens.length ? tokens.join('\n') : null;
+    return result === null ? null : assertStringBudget(result, 'Telemetry', LIMITS.telemetryChars);
   }
 
-  // ── 4. STATS TABLE ────────────────────────────────────────────────────────
-  const STATS_CANDS = [
-    'table.match-stats-table', 'fw-hide-spoils table',
-    '.match-stats-table', 'fw-match-stats table', '[class*="stats-table"]',
-  ];
-  let statsEl = null;
-  for (const sel of STATS_CANDS) {
-    statsEl = document.querySelector(sel);
-    if (statsEl) break;
-  }
-  if (statsEl) {
-    result.statistics = extractStatsTable(statsEl);
-  } else {
-    result.errors.push('STATS_NOT_FOUND: activate Statistics tab first.');
+  function extractStats() {
+    const candidates = [
+      'table.match-stats-table', 'fw-hide-spoils table',
+      '.match-stats-table', 'fw-match-stats table', '[class*="stats-table"]',
+    ];
+    let table = null;
+    for (const selector of candidates) {
+      table = document.querySelector(selector);
+      if (table) break;
+    }
+    if (!table) return null;
+
+    const rows = [...table.querySelectorAll('tr')];
+    if (rows.length > SCRAPER_LIMITS.statsRows) {
+      throw new ScrapeError('INPUT_LIMIT', `Statistics exceed ${SCRAPER_LIMITS.statsRows} rows.`);
+    }
+    const stats = Object.create(null);
+    for (const row of rows) {
+      const cells = [...row.querySelectorAll('td, th')].map(cell => cell.textContent.trim());
+      if (cells.length !== 3 || !cells[1]) continue;
+      const label = assertStringBudget(cells[1], 'Statistic label', LIMITS.statisticLabelChars);
+      const home = assertStringBudget(cells[0], 'Statistic home value', LIMITS.statisticValueChars);
+      const away = assertStringBudget(cells[2], 'Statistic away value', LIMITS.statisticValueChars);
+      Object.defineProperty(stats, label, {
+        value: { home, away }, enumerable: true, configurable: true, writable: true,
+      });
+    }
+    return Object.keys(stats).length ? stats : null;
   }
 
-  // ── 5. SANITY CHECK ──────────────────────────────────────────────────────
-  // A FinalWhistle DOM/selector change could make findNarrativeElement() grab an
-  // element that's missing opportunities (or telemetry that's out of sync with
-  // it), and parser.js's narrative↔stream pairing has no way to detect that on
-  // its own — it would just silently pair opportunities with the wrong stream
-  // data instead of visibly failing. Catch the coarse case here, right after
-  // scraping, rather than letting corrupted input propagate into analysis as
-  // confidently-wrong numbers. This can't see a CA sub-block miscount (parser.js
-  // splits those out of a normal opportunity's own token stream, not a separate
-  // O_*_START token), so a match is still exactly one real O_ token — this is a
-  // real 1:1 count, not an approximation.
-  if (result.narrative) {
-    const narrativeOppCount = (result.narrative.match(/^Opportunity for /gm) || []).length;
-    if (narrativeOppCount === 0) {
-      result.errors.push('NARRATIVE_NO_OPPORTUNITIES: narrative element was found but contains no "Opportunity for" lines.');
-    } else if (result.telemetry) {
-      const telemetryOppCount = (result.telemetry.match(/- O_\w+/g) || []).length;
-      if (telemetryOppCount !== narrativeOppCount) {
-        result.warnings.push(
-          `OPPORTUNITY_COUNT_MISMATCH: narrative has ${narrativeOppCount} opportunit${narrativeOppCount === 1 ? 'y' : 'ies'}, ` +
-          `telemetry has ${telemetryOppCount} opportunity start${telemetryOppCount === 1 ? '' : 's'} — some opportunities may end up paired with the wrong stream data.`
-        );
+  function baseResult(url) {
+    return {
+      version: CONTRACT_VERSION,
+      ok: false,
+      stage: 'complete',
+      errors: [],
+      warnings: [],
+      narrative: null,
+      telemetry: null,
+      statistics: null,
+      homeTeam: null,
+      awayTeam: null,
+      url,
+      scrapedAt: Date.now(),
+    };
+  }
+
+  function scrape() {
+    const url = canonicalMatchUrl(location.href);
+    if (!url) {
+      // The service worker rejects this shape too; returning a typed error makes
+      // local scraper tests and unexpected races fail clearly rather than click.
+      throw new ScrapeError('WRONG_PAGE', 'Open a valid FinalWhistle /en/match/{UUID} report first.');
+    }
+    const result = baseResult(url);
+
+    try {
+      inspectPageBudget();
+      const teamLinks = [...document.querySelectorAll('h5 a.text-decoration-none')];
+      if (teamLinks.length !== 2) {
+        throw new ScrapeError('WRONG_PAGE', 'Expected match-report team headings were not found; nothing was clicked.');
       }
-    }
-  }
+      result.homeTeam = assertStringBudget(teamLinks[0].textContent.trim(), 'Home team', LIMITS.teamNameChars);
+      result.awayTeam = assertStringBudget(teamLinks[1].textContent.trim(), 'Away team', LIMITS.teamNameChars);
 
-  result.ok = result.errors.length === 0;
-  return result;
-}
+      inspectPageBudget();
+      result.narrative = extractNarrative();
+      result.telemetry = extractTelemetry();
+      result.statistics = extractStats();
 
-/**
- * Find the element whose text contains "Opportunity for".
- * Among elements whose subtree contains both the marker and a score like
- * [0-0], pick the deepest (most specific container).
- *
- * A single bottom-up pass instead of `querySelectorAll('*')` + `.textContent`
- * per element: reading .textContent on an ancestor re-concatenates every
- * descendant's text, so on a deep Angular tree the same characters get
- * revisited once per ancestor level — O(nodes × depth). This walks each
- * text node once and ORs "has marker" / "has score" up through direct
- * parents, so each node is visited exactly once — O(nodes).
- *
- * Note: this preserves the original "deepest qualifying element" rule
- * rather than stopping at the nearest ancestor of the first match — real
- * narratives repeat "Opportunity for" and "[H-A]" once per opportunity, so
- * if individual opportunity rows are themselves separate DOM nodes, a
- * nearest-ancestor walk from the *first* occurrence would stop there and
- * only capture that one opportunity instead of the whole match report.
- */
-function findNarrativeElement() {
-  const MARKER = 'Opportunity for';
-  const SCORE  = /\[\d+-\d+\]/;
-
-  let best = null;
-  let bestDepth = -1;
-
-  function visit(el, depth) {
-    let hasMarker = false, hasScore = false;
-    for (const child of el.childNodes) {
-      if (child.nodeType === Node.TEXT_NODE) {
-        const t = child.nodeValue;
-        if (!hasMarker && t.includes(MARKER)) hasMarker = true;
-        if (!hasScore && SCORE.test(t)) hasScore = true;
-      } else if (child.nodeType === Node.ELEMENT_NODE) {
-        const [childHasMarker, childHasScore] = visit(child, depth + 1);
-        hasMarker = hasMarker || childHasMarker;
-        hasScore  = hasScore  || childHasScore;
+      if (!result.narrative) {
+        result.errors.push('NARRATIVE_NOT_FOUND: Finish match playback with the page\'s skip-to-end control, then Scrape again.');
       }
-    }
-    if (hasMarker && hasScore && depth > bestDepth) {
-      best = el;
-      bestDepth = depth;
-    }
-    return [hasMarker, hasScore];
-  }
-
-  visit(document.body, 0);
-  return best;
-}
-
-/**
- * Parse telemetry from Angular-rendered .telemetry-body DOM.
- */
-function extractTelemetryFromDOM() {
-  const container = document.querySelector('.telemetry-body');
-  if (!container) return null;
-  const lines = [...container.querySelectorAll('.telemetry-line')];
-  if (!lines.length) return null;
-
-  const tokens = [];
-  for (const line of lines) {
-    const raw = line.textContent;
-    const mM = raw.match(/(\d+)'/);
-    if (!mM) continue;
-    const minute = mM[1];
-    const sideEl = line.querySelector('span.home, span.away');
-    if (!sideEl) continue;
-    const side = sideEl.classList.contains('home') ? 'H' : 'A';
-    const kindEl = line.querySelector('[class^="tele-"]');
-    if (!kindEl) continue;
-    const kind = kindEl.textContent.trim();
-    const valEl = line.querySelector('[class^="denom"]');
-    const val = valEl ? valEl.textContent.trim() : null;
-    tokens.push(val !== null
-      ? `${minute}' - ${side} - ${kind} - (${val})`
-      : `${minute}' - ${side} - ${kind}`);
-  }
-  return tokens.length ? tokens.join('\n') : null;
-}
-
-function extractStatsTable(tableEl) {
-  const stats = {};
-  for (const row of tableEl.querySelectorAll('tr')) {
-    const cells = [...row.querySelectorAll('td, th')].map(c => c.textContent.trim());
-    if (cells.length === 3 && cells[1]) {
-      stats[cells[1]] = { home: cells[0], away: cells[2] };
-    }
-  }
-  return Object.keys(stats).length ? stats : null;
-}
-
-/**
- * Resolve as soon as `selector` matches something in the document, instead of
- * re-querying on a fixed interval. querySelector itself is cheap (unlike the
- * textContent scan below), so this only needs to react to DOM changes, not
- * re-read anything large or repeated on every tick.
- */
-function waitForElement(selector, timeout = 7500) {
-  return new Promise(resolve => {
-    const existing = document.querySelector(selector);
-    if (existing) { resolve(existing); return; }
-
-    const observer = new MutationObserver(() => {
-      const el = document.querySelector(selector);
-      if (el) { observer.disconnect(); clearTimeout(timer); resolve(el); }
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
-
-    const timer = setTimeout(() => { observer.disconnect(); resolve(null); }, timeout);
-  });
-}
-
-/**
- * Resolve once `marker` appears anywhere in the page text. Unlike polling
- * `document.body.textContent.includes(marker)` on an interval — which
- * re-serializes the entire accumulated page on every tick, up to 50 times
- * while the report streams in — this only inspects what a mutation actually
- * added, so each check is bounded by the size of the new content, not the
- * whole page so far. There's no single selector for "the narrative started"
- * (that's what findNarrativeElement figures out afterward), so text is the
- * only signal available here; the point is to stop re-scanning everything
- * that hasn't changed.
- */
-function waitForText(marker, timeout = 7500) {
-  return new Promise(resolve => {
-    if (document.body.textContent.includes(marker)) { resolve(true); return; }
-
-    const seen = (mutations) => mutations.some(m => {
-      if (m.type === 'characterData') return m.target.textContent?.includes(marker);
-      return [...m.addedNodes].some(n =>
-        (n.nodeType === Node.TEXT_NODE ? n.nodeValue : n.textContent)?.includes(marker));
-    });
-
-    const observer = new MutationObserver(mutations => {
-      if (seen(mutations)) { observer.disconnect(); clearTimeout(timer); resolve(true); }
-    });
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-
-    const timer = setTimeout(() => { observer.disconnect(); resolve(false); }, timeout);
-  });
-}
-
-/**
- * Async entry point:
- * 1. Click fast-forward button → wait for match report to render
- * 2. Click telemetry toggle → wait for telemetry lines to render
- * 3. Run fwScrape()
- */
-async function fwScrapeWithTelemetry() {
-  const TIMEOUT_MS = 7500;
-
-  // ── Step 1: Fast-forward to end of match ─────────────────────────────────
-  // The match viewer has playback buttons. The fast-forward (skip-to-end)
-  // button renders the full narrative. Try several selector candidates.
-  const FF_SELS = [
-    'button[title="Fast Forward"]',
-    'button[title="Skip to end"]',
-    'button[title="Go to end"]',
-    'button .bi-skip-end-fill',          // Bootstrap icon — select parent
-    'button .bi-fast-forward-fill',
-    'button .bi-skip-end',
-    'button .bi-fast-forward',
-    '.btn .bi-skip-end-fill',
-    '.bi-skip-end-fill',
-    '.bi-fast-forward-fill',
-  ];
-
-  if (!document.body.textContent.includes('Opportunity for')) {
-    let ffBtn = null;
-    for (const sel of FF_SELS) {
-      const el = document.querySelector(sel);
-      if (el) {
-        // If we matched the icon span, click its parent button
-        ffBtn = el.closest('button') || el;
-        break;
+      if (!result.telemetry) {
+        result.errors.push('TELEMETRY_NOT_FOUND: Show telemetry on the match report, then Scrape again.');
       }
+      if (!result.statistics) {
+        result.errors.push('STATISTICS_NOT_FOUND: Open the match Statistics tab once, then Scrape again.');
+      }
+    } catch (error) {
+      const code = error instanceof ScrapeError ? error.code : 'SCRAPE_FAILURE';
+      const safe = error instanceof ScrapeError
+        ? error.message
+        : 'SCRAPE_FAILURE: The match report could not be read safely.';
+      result.stage = 'scrape-failed';
+      result.errors = [`${code}: ${safe.replace(/^[A-Z_]+:\s*/, '')}`];
     }
 
-    if (ffBtn) {
-      ffBtn.click();
-      await waitForText('Opportunity for', TIMEOUT_MS);
-    } else {
-      // Record button icons for debugging; stored so fwScrape can emit a warning
-      window._fwFfMissed = [...document.querySelectorAll('button i[class*="bi-"]')]
-        .map(i => i.className).join(' | ');
-    }
+    result.ok = result.errors.length === 0;
+    result.scrapedAt = Date.now();
+    return result;
   }
 
-  // ── Step 2: Telemetry toggle ──────────────────────────────────────────────
-  if (!document.querySelector('.telemetry-body .telemetry-line')) {
-    const btn = document.querySelector('button[title="Toggle Telemetry"]');
-    if (btn) {
-      btn.click();
-      await waitForElement('.telemetry-body .telemetry-line', TIMEOUT_MS);
-    }
-  }
-
-  return fwScrape();
-}
+  root.FWMatchAnalyserScraper = Object.freeze({ version: CONTRACT_VERSION, scrape });
+})(globalThis);
