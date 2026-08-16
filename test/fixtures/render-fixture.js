@@ -5,7 +5,17 @@ const status = document.getElementById('fixture-status');
 
 function nextPaint(win) {
   return new Promise(resolve => {
-    win.requestAnimationFrame(() => win.requestAnimationFrame(resolve));
+    // Double-rAF is the real-paint signal in interactive Chrome. Some embedded/
+    // automation contexts never fire requestAnimationFrame at all (no active paint
+    // loop — observed 2026-08-14 driving this fixture over the loopback origin), which
+    // hung every await here forever. The timeout floor keeps the fixture honest there:
+    // DOM mutations in the viewer are synchronous, so once handlers/microtasks have
+    // flushed the assertions below see the same state a paint would.
+    const timer = win.setTimeout(resolve, 120);
+    win.requestAnimationFrame(() => win.requestAnimationFrame(() => {
+      win.clearTimeout(timer);
+      resolve();
+    }));
   });
 }
 
@@ -22,8 +32,15 @@ async function inspectJpeg(win, blob) {
   const objectUrl = win.URL.createObjectURL(blob);
   try {
     const image = new win.Image();
-    image.src = objectUrl;
-    await image.decode();
+    // load-event based rather than image.decode(): decode() never settles in some
+    // embedded/automation Chromium contexts (observed 2026-08-14 driving this fixture
+    // over the sanctioned loopback origin), silently hanging the whole run. The load
+    // event still proves the bytes parse as an image and populates naturalWidth/Height.
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => reject(new Error('exported JPEG failed to load as an image'));
+      image.src = objectUrl;
+    });
     return {
       type: blob.type,
       byteLength: bytes.length,
@@ -69,8 +86,15 @@ function exportSvgIsSelfContained(svg) {
   };
 }
 
-frame.addEventListener('load', async () => {
+let _fixtureStarted = false;
+async function runFixture() {
+  if (_fixtureStarted) return;
+  _fixtureStarted = true;
+  // Progress marker for diagnosing a mid-flight hang (an await that never settles
+  // leaves the last completed step name behind in document.body.dataset.fixtureStep).
+  const step = name => { document.body.dataset.fixtureStep = name; };
   try {
+    step('hook');
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
     const hook = win.FWMatchAnalyserTest;
@@ -112,6 +136,13 @@ frame.addEventListener('load', async () => {
       'Keeper [GK] was fooled.',
       'GOAL!',
       '[1-0]',
+      // A material tactical change between the two opportunities: away now has two
+      // tactical phases (kickoff + this change), exercising the Tactics tab's event list
+      // and the Analysis tab's phase comparison — with a hostile team name flowing
+      // through both panels' escaping.
+      'Minute 60',
+      '[1-0]',
+      `${hostileAwayTeam} - Issued order- Change mentality to ATTACKING`,
       'Minute 70',
       '[1-0]',
       `Opportunity for ${hostileAwayTeam}.`,
@@ -172,7 +203,7 @@ frame.addEventListener('load', async () => {
     ].join('\n');
 
     const payload = {
-      version: 1,
+      version: 2,
       ok: false,
       stage: 'complete',
       errors: ['Hostile error <img id="error-injected" src=x onerror="document.body.dataset.xss=1">'],
@@ -180,6 +211,16 @@ frame.addEventListener('load', async () => {
       narrative,
       telemetry,
       statistics,
+      initialTactics: {
+        home: {
+          mentality: 'NORMAL', style: 'THROUGH_BALLS', marking: 'ZONE',
+          defenceFocus: 'NORMAL', preferredSide: 'NORMAL',
+        },
+        away: {
+          mentality: 'NORMAL', style: 'SHORT_PASSES', marking: 'MAN_TO_MAN',
+          defenceFocus: 'NORMAL', preferredSide: 'LEFT_RIGHT',
+        },
+      },
       homeTeam: hostileTeam,
       awayTeam: hostileAwayTeam,
       url: 'https://www.finalwhistle.org/en/match/123e4567-e89b-12d3-a456-426614174000',
@@ -187,8 +228,10 @@ frame.addEventListener('load', async () => {
     };
     // Match chrome.runtime's structured-clone boundary: create the received
     // object in the viewer realm before handing it to the renderer.
+    step('render');
     hook.render(win.JSON.parse(JSON.stringify(payload)));
     await nextPaint(win);
+    step('rendered');
 
     const forbiddenIds = [
       'stat-injected', 'value-injected', 'team-injected', 'player-injected',
@@ -196,7 +239,10 @@ frame.addEventListener('load', async () => {
     ];
     const injected = forbiddenIds.filter(id => doc.getElementById(id));
 
-    const rowAt = idx => doc.querySelector(`.opp-row[data-idx="${idx}"]`);
+    // Scoped to the Opportunities list: the Analysis tab's defensive-breakdown rows
+    // reuse the same .opp-row class for shared hover/click delegation, so unscoped
+    // .opp-row selectors would now also count those.
+    const rowAt = idx => doc.querySelector(`#opp-list .opp-row[data-idx="${idx}"]`);
     const ordinaryRow = rowAt(0);
     const counterRow = rowAt(1);
     if (!ordinaryRow || !counterRow) throw new Error('Expected both opportunity rows.');
@@ -241,6 +287,7 @@ frame.addEventListener('load', async () => {
       pinnedCounterRow.getAttribute('aria-pressed') === 'true' &&
       pinnedCounterRow.getAttribute('aria-expanded') === 'true';
 
+    step('exports');
     const overviewSvg = hook.buildExportSvg('overview');
     const possessionSvg = hook.buildExportSvg('possession');
     const fullViewSvg = hook.buildExportSvg('full-view');
@@ -250,6 +297,7 @@ frame.addEventListener('load', async () => {
     const overviewJpeg = await inspectJpeg(win, overviewExport.blob);
     const possessionJpeg = await inspectJpeg(win, possessionExport.blob);
     const fullViewJpeg = await inspectJpeg(win, fullViewExport.blob);
+    step('exports-inspected');
     const svgAudit = exportSvgIsSelfContained(`${overviewSvg}\n${possessionSvg}\n${fullViewSvg}`);
 
     const literalHostileText = doc.body.textContent.includes('<img id="team-injected"');
@@ -265,6 +313,7 @@ frame.addEventListener('load', async () => {
 
     // Whole match, filtering, a fresh render, scrape failure, and explicit reset must
     // all dispose of the pin rather than leave a hidden/stale possession behind.
+    step('whole-match');
     doc.getElementById('btn-whole').click();
     await nextPaint(win);
     const wholeMatchClearsPin = !doc.querySelector('.opp-row.pinned') &&
@@ -274,16 +323,18 @@ frame.addEventListener('load', async () => {
     const fullViewWithoutPin = wholeMatchFullView.includes('WHOLE MATCH') &&
       wholeMatchFullView.includes('No possession pinned.');
 
+    step('filter');
     rowAt(1).click();
     doc.querySelector('.filter-pill[data-filter="home"]').click();
     await nextPaint(win);
     const filterClearsPin = !doc.querySelector('.opp-row.pinned') &&
       !doc.querySelector('#chain-highlight [data-path]') &&
       doc.getElementById('export-possession-option').disabled &&
-      doc.querySelectorAll('.opp-row').length === 1;
+      doc.querySelectorAll('#opp-list .opp-row').length === 1;
     const filteredFullView = hook.buildExportSvg('full-view');
     const fullViewUsesCurrentFilter = filteredFullView.includes('HOME STARTING OPPORTUNITIES');
 
+    step('rerender');
     hook.render(win.JSON.parse(JSON.stringify(payload)));
     rowAt(1).click();
     hook.render(win.JSON.parse(JSON.stringify(payload)));
@@ -293,8 +344,9 @@ frame.addEventListener('load', async () => {
       doc.getElementById('pass-summary').childElementCount === 0 &&
       doc.getElementById('pass-summary').style.display === 'none' &&
       doc.getElementById('raw-text').textContent === '' &&
-      doc.querySelectorAll('.opp-row').length === 2;
+      doc.querySelectorAll('#opp-list .opp-row').length === 2;
 
+    step('failure');
     rowAt(1).click();
     hook.render(win.JSON.parse(JSON.stringify({
       ...payload,
@@ -316,6 +368,7 @@ frame.addEventListener('load', async () => {
       doc.getElementById('raw-text').textContent === '' &&
       doc.getElementById('btn-save-jpg').disabled;
 
+    step('reset');
     hook.reset('Fixture reset');
     await nextPaint(win);
     const resetPurgesSourceData = !doc.body.textContent.includes('team-injected') &&
@@ -334,6 +387,7 @@ frame.addEventListener('load', async () => {
     // A real match can contain dozens of opportunities. Expand the validated in-memory
     // fixture temporarily to prove the full-view list stays bounded and emits an explicit
     // continuation marker instead of growing beyond the fixed 1920×1080 canvas.
+    step('dense');
     const denseMatch = hook.getMatch();
     const originalOpportunityCount = denseMatch.opportunities.length;
     for (let index = originalOpportunityCount; index < 34; index += 1) {
@@ -350,15 +404,36 @@ frame.addEventListener('load', async () => {
       denseFullViewJpeg.width === 1920 && denseFullViewJpeg.height === 1080 &&
       denseFullViewJpeg.byteLength <= 5_000_000;
 
+    step('checks');
     const checks = {
       injectedElements: injected.length,
       bodyXssMarker: doc.body.dataset.xss || null,
       opportunitiesTab: [...doc.querySelectorAll('.tab')].some(node => node.textContent === 'Opportunities'),
       statisticsTab: [...doc.querySelectorAll('.tab')].some(node => node.textContent === 'Statistics'),
+      phasesTab: [...doc.querySelectorAll('.tab')].some(node => node.textContent === 'Phases'),
+      squadTab: [...doc.querySelectorAll('.tab')].some(node => node.textContent === 'Tactics'),
+      analysisTab: [...doc.querySelectorAll('.tab')].some(node => node.textContent === 'Analysis'),
       narrativeTab: [...doc.querySelectorAll('.tab')].some(node => node.textContent === 'Narrative'),
       telemetryTab: [...doc.querySelectorAll('.tab')].some(node => node.textContent === 'Telemetry'),
       pitchSvg: !!doc.querySelector('#pitch-container svg'),
-      opportunityRows: doc.querySelectorAll('.opp-row').length,
+      opportunityRows: doc.querySelectorAll('#opp-list .opp-row').length,
+      timelineMarkers: doc.querySelectorAll('.tl-marker').length,
+      // MA-C11 closure — every secondary view renders real content from this fixture:
+      phasesPanelContent: doc.getElementById('panel-phases').textContent.includes('Opportunity share'),
+      squadPanelReflectsEvent: doc.getElementById('panel-squad').textContent.includes('ATTACKING'),
+      analysisFunnel: doc.getElementById('panel-analysis').textContent.includes('Opportunity Funnel'),
+      // Home never changed tactics (1 phase); away's minute-60 mentality change makes 2.
+      analysisPhaseCards: doc.getElementById('panel-analysis').textContent.includes('Tactical Phase Comparison (1)') &&
+        doc.getElementById('panel-analysis').textContent.includes('Tactical Phase Comparison (2)'),
+      // Shots conceded: home defends away's saved shot (1 row); away defends home's
+      // opening goal and home's counter-attack goal (2 rows).
+      analysisBreakdownRows: doc.querySelectorAll('#panel-analysis .opp-row').length,
+      analysisRowsResolveToOpportunities: [...doc.querySelectorAll('#panel-analysis .opp-row')]
+        .every(node => ['0', '1'].includes(node.dataset.idx)),
+      // The full-view export's tab-bar replica must list EVERY live tab (the 0.6.1
+      // field defect: Phases/Tactics were missing from the exported header).
+      exportTabBarComplete: ['OPPORTUNITIES', 'STATISTICS', 'PHASES', 'TACTICS', 'ANALYSIS', 'NARRATIVE', 'TELEMETRY']
+        .every(label => fullViewSvg.includes(`>${label}</text>`)),
       literalHostileText,
       prototypeStatKeyRendered,
       prototypePlayerNamesRendered,
@@ -411,8 +486,13 @@ frame.addEventListener('load', async () => {
       resetPurgesSourceData,
     };
     const pass = checks.injectedElements === 0 && !checks.bodyXssMarker &&
-      checks.opportunitiesTab && checks.statisticsTab && checks.narrativeTab &&
+      checks.opportunitiesTab && checks.statisticsTab && checks.phasesTab &&
+      checks.squadTab && checks.analysisTab && checks.narrativeTab &&
       checks.telemetryTab && checks.pitchSvg && checks.opportunityRows === 2 &&
+      checks.timelineMarkers === 2 && checks.phasesPanelContent &&
+      checks.squadPanelReflectsEvent && checks.analysisFunnel &&
+      checks.analysisPhaseCards && checks.analysisBreakdownRows === 3 &&
+      checks.analysisRowsResolveToOpportunities && checks.exportTabBarComplete &&
       checks.literalHostileText && checks.prototypeStatKeyRendered &&
       checks.prototypePlayerNamesRendered && checks.pinnedCounterPersists &&
       checks.pinnedPrimaryPath && checks.pinnedCounterPath &&
@@ -447,4 +527,14 @@ frame.addEventListener('load', async () => {
     status.textContent = `FAIL ${String(error?.message || error)}`;
     status.style.color = '#ff8a80';
   }
-});
+}
+
+frame.addEventListener('load', () => { void runFixture(); });
+// A fast server (the sanctioned 127.0.0.1:8765 loopback) can finish loading the iframe
+// before this script's listener attaches — the load event then never fires for us and
+// the fixture sat at "fixture loading" forever. If the viewer document is already
+// complete and has exposed its hook, run immediately; the _fixtureStarted guard keeps
+// the two entry points from double-running.
+if (frame.contentDocument?.readyState === 'complete' && frame.contentWindow?.FWMatchAnalyserTest) {
+  void runFixture();
+}

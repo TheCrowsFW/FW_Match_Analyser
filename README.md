@@ -1,44 +1,50 @@
 # FinalWhistle Match Analyser — Hardened
 
-A hardened build of [BillyMcSkintos/FW_Match_Analyser](https://github.com/BillyMcSkintos/FW_Match_Analyser) (MIT). One-time snapshot, version `0.6.0-local` — shared so the refinements can be inspected and reused. Not a maintained fork.
+This is an immutable hardened-source snapshot of [BillyMcSkintos/FW_Match_Analyser](https://github.com/BillyMcSkintos/FW_Match_Analyser), published under Billy McSkintos's MIT license. Branch `hardened-0.8.0` carries display version `0.8.0-local` and supersedes—but does not rewrite—the earlier `hardened-0.6.0` snapshot.
 
-Same feature set as upstream 0.2.6 — opportunity list with the 0–90′ match timeline, pitch chain visualization with click-to-pin and paired starting/counter paths, Statistics, Phases, Squad, and color-coded Narrative/Telemetry — plus local JPG export (full 1920×1080 workspace, whole-match overview, or compact pinned possession) with no extra permission.
+The snapshot brings the safe Chrome functionality from upstream `main` at `4773c29` onto the stricter hardened base: the Analysis layer, observed kickoff tactics, compact diagnostics, extra-time phases through 120′, offside traps, rebound/woodwork shot chains, newer narrative wording, recovery-path rendering, and bounded local JPG export.
 
-## What "hardened" means
+Not included in this snapshot:
 
-The trust model is deliberately stricter than upstream:
+- Upstream's broader `tabs`, host-permission, persistent-storage, and automatic page-control model.
+- The current upstream player-statistics tables, which need a separate metric/attribution review.
+- Firefox compatibility. This branch is the verified Chrome line; Firefox work is intentionally isolated from it.
+- Any private operating material, match capture, account data, or deployment history.
 
-| Surface | Upstream 0.2.6 | This build |
-|---|---|---|
-| Permissions | `activeTab`, `scripting`, `storage`, `tabs` + `https://*.finalwhistle.org/*` host access | `activeTab`, `scripting`, `storage` only — no host permissions, no `tabs` |
-| Which tab is read | Most recently accessed FinalWhistle tab | Only the exact tab whose toolbar icon you clicked, bound by nonce + URL |
-| Page interaction | Synthesizes fast-forward/Telemetry clicks | Fully read-only — never clicks, focuses, or mutates the page |
-| Scrape data | Persistent `chrome.storage.local` | `chrome.storage.session` only, per-viewer, 30-minute TTL, cleared on viewer close |
-| Network | Not restricted by CSP | CSP `connect-src 'none'` — outbound connections denied |
-| Inputs | Unbounded | Character/line/token/opportunity/phase budgets; malformed input fails loudly |
-| Registries | Plain `{}` objects keyed by player names | `Map`/null-prototype registries (hostile names like `__proto__` are safe) |
-| Escaping | Escape-then-decorate | Cursor-based colorization; every page-derived token escaped and length-bounded |
-| Messaging | Untyped messages | Versioned schemas validated on both ends; unknown shapes rejected |
-| Keyboard | Mouse only | Rows, tabs, filter pills, and timeline markers are keyboard-operable with ARIA state |
+## Hardened boundary
 
-Parser semantics match upstream 0.2.6 (trailing terminal-event merge, shot/penalty-taker identity, keeper `FUMBLED` outcome, injury `LIGHT`/`SEVERE`/`UNKNOWN` with half-time persistence, per-step attacking/defending attribution, stream-match-confidence warnings), reimplemented on top of the bounded parser. Analysis formulas were not otherwise changed.
+| Surface | Hardened behavior |
+|---|---|
+| Permissions | `activeTab`, `scripting`, and `storage` only; no host permissions and no `tabs` permission |
+| Tab selection | Only the exact tab whose toolbar action the user clicked, bound to a nonce and canonical URL |
+| Page behavior | Read-only extraction; no synthesized click, focus, form action, or DOM mutation |
+| Storage | `chrome.storage.session` only, per viewer, with 30-minute expiry and viewer-close cleanup |
+| Network | CSP `connect-src 'none'`; no outbound runtime request, remote script, or telemetry |
+| Inputs | Exact versioned schemas plus character, line, token, opportunity, phase, and message budgets |
+| Dynamic keys | `Map` or null-prototype registries, including hostile names such as `__proto__` |
+| Rendering | Page-derived text escaped and bounded; diagnostics omit the full narrative; JPGs are reconstructed locally without capture/download permissions |
 
-## Install (unpacked)
+## Install for local review
+
+This repository is source, not a signed Chrome Web Store package.
 
 1. Open `chrome://extensions` and enable **Developer mode**.
-2. **Load unpacked** → select this folder.
-3. Open a completed report at `https://www.finalwhistle.org/en/match/{UUID}`, reveal Telemetry/Statistics once, then click the extension icon.
+2. Choose **Load unpacked** and select this checked-out branch folder.
+3. Open a completed report at the exact route `https://www.finalwhistle.org/en/match/{UUID}`.
+4. Finish playback, show Telemetry, and click the extension toolbar action on that report tab.
+
+Statistics are supplementary in this release: if the source panel is unavailable, the analyser warns but can still process a valid Narrative/Telemetry pair.
 
 ## Verify
 
-No dependencies, no build step:
+No dependencies or build step are required:
 
 ```sh
 npm run verify
 ```
 
-Runs `node --check` on every file, 45 parser/security/presentation tests, and a static audit (permissions, CSP, sink scan, PNG structure).
+The snapshot passes JavaScript syntax checks, **119 tests**, and an **18-file static security audit** with zero runtime network, dynamic-execution, or persistent-storage sinks. Fixtures are synthetic/anonymized and contain no real player or club identities.
 
 ## License
 
-MIT, per the upstream project — see [LICENSE](LICENSE). Upstream authorship: Billy McSkintos. Hardening and additional tests by the snapshot author.
+MIT; see [LICENSE](LICENSE). Upstream authorship: Billy McSkintos. Hardening, adapted regressions, and presentation additions are provided under the same license.

@@ -16,6 +16,7 @@ const {
   phaseWindowIndex,
   computePhaseWindows,
   buildTimelineMarkers,
+  timelineScaleMax,
   groupTirednessByPlayer,
 } = require('./presentation.js');
 
@@ -183,8 +184,8 @@ test('JPG filename construction rejects hostile URLs, scopes, and indexes', () =
 
 // ── Phase windows, timeline markers, squad grouping (upstream 0.2.6 port) ─────
 
-test('phase window boundaries are exclusive of hi, minute 90 and strays clamp inward', () => {
-  assert.equal(PHASE_WINDOWS.length, 4);
+test('phase window boundaries are exclusive of hi through extra time and strays clamp inward', () => {
+  assert.equal(PHASE_WINDOWS.length, 6);
   assert.equal(phaseWindowIndex(0), 0);
   assert.equal(phaseWindowIndex(29), 0);
   assert.equal(phaseWindowIndex(30), 1, "minute 30 belongs to the 30-45 window");
@@ -192,8 +193,12 @@ test('phase window boundaries are exclusive of hi, minute 90 and strays clamp in
   assert.equal(phaseWindowIndex(45), 2, "minute 45 belongs to the 45-70 window");
   assert.equal(phaseWindowIndex(69), 2);
   assert.equal(phaseWindowIndex(70), 3);
-  assert.equal(phaseWindowIndex(90), 3, 'minute 90 belongs to the last window');
-  assert.equal(phaseWindowIndex(300), 3, 'out-of-range clamps into the last window');
+  assert.equal(phaseWindowIndex(89), 3);
+  assert.equal(phaseWindowIndex(90), 4, 'minute 90 begins the first extra-time window');
+  assert.equal(phaseWindowIndex(104), 4);
+  assert.equal(phaseWindowIndex(105), 5, 'minute 105 begins the second extra-time window');
+  assert.equal(phaseWindowIndex(120), 5, 'minute 120 belongs to the last window');
+  assert.equal(phaseWindowIndex(300), 5, 'out-of-range clamps into the last window');
   assert.equal(phaseWindowIndex(-4), 0);
   assert.equal(phaseWindowIndex(null), 0);
   assert.equal(clampMinute(Number.NaN), 0);
@@ -220,10 +225,10 @@ test('phase windows count opportunities by starter and shots/goals by actual att
   assert.equal(stats[3].away.shots, 1, 'the counter shot credits the countering side');
   assert.equal(stats[3].away.goals, 1);
   assert.equal(stats[3].away.opps, 1);
-  assert.deepEqual(computePhaseWindows(null).map(w => w.home.opps), [0, 0, 0, 0]);
+  assert.deepEqual(computePhaseWindows(null).map(w => w.home.opps), [0, 0, 0, 0, 0, 0]);
 });
 
-test('timeline markers keep original indexes under filtering and clamp minutes', () => {
+test('timeline markers keep original indexes, clamp minutes, and expand only for extra time', () => {
   const opportunities = [
     { minute: 5, teamSide: 'home', hasGoal: false, hasShot: true, steps: [] },
     { minute: 50, teamSide: 'away', hasGoal: true, hasShot: true, steps: [{ stepType: 'SP_PASS' }] },
@@ -233,12 +238,20 @@ test('timeline markers keep original indexes under filtering and clamp minutes',
   assert.equal(all.length, 3);
   assert.equal(all[1].setPiece, true, 'SP steps mark a set-piece opportunity');
   assert.equal(all[2].setPiece, true, 'a penalty marks a set-piece opportunity');
-  assert.equal(all[2].minute, 90, 'stray minutes clamp to 90');
+  assert.equal(all[2].minute, 120, 'stray minutes clamp to the extra-time ceiling');
   assert.equal(all[2].fraction, 1);
+  assert.equal(timelineScaleMax(opportunities), 120);
   const awayOnly = buildTimelineMarkers(opportunities, 'away');
   assert.equal(awayOnly.length, 1);
   assert.equal(awayOnly[0].idx, 1, 'filtering never renumbers the original index');
   assert.deepEqual(buildTimelineMarkers(undefined, 'both'), []);
+
+  const regulation = [
+    { minute: 45, teamSide: 'home', steps: [] },
+    { minute: 90, teamSide: 'away', steps: [] },
+  ];
+  assert.equal(timelineScaleMax(regulation), 90);
+  assert.deepEqual(buildTimelineMarkers(regulation).map(marker => marker.fraction), [0.5, 1]);
 });
 
 test('tiredness grouping collects per player in minute order and survives hostile names', () => {

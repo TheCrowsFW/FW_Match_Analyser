@@ -12,7 +12,9 @@
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.FWAnalyserContracts = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function buildContracts() {
-  const CONTRACT_VERSION = 1;
+  // Version 2 adds the bounded pre-match initialTactics field to the exact scrape
+  // envelope. Old session records fail closed and are removed by the worker cleanup.
+  const CONTRACT_VERSION = 2;
   const FLOW_TTL_MS = 30 * 60 * 1000;
   const STALE_AFTER_MS = 5 * 60 * 1000;
   const FLOW_ID_RE = /^[0-9a-f]{32}$/;
@@ -27,13 +29,14 @@
     statisticRows: 250,
     statisticLabelChars: 160,
     statisticValueChars: 80,
+    tacticValueChars: 40,
     messages: 24,
     messageChars: 500,
   });
 
   const RESULT_KEYS = Object.freeze([
     'version', 'ok', 'stage', 'errors', 'warnings', 'narrative',
-    'telemetry', 'statistics', 'homeTeam', 'awayTeam', 'url', 'scrapedAt',
+    'telemetry', 'statistics', 'initialTactics', 'homeTeam', 'awayTeam', 'url', 'scrapedAt',
   ]);
   const RESULT_STAGES = new Set([
     'complete', 'scrape-failed', 'wrong-page', 'stale-page',
@@ -193,6 +196,36 @@
     return clean;
   }
 
+  const INITIAL_TACTIC_FIELDS = Object.freeze([
+    'mentality', 'style', 'marking', 'defenceFocus', 'preferredSide',
+  ]);
+
+  function validateTacticSide(value, field) {
+    if (!isPlainRecord(value)) fail('INVALID_SHAPE', `${field} must be a record.`);
+    const keys = Object.keys(value);
+    if (keys.some(key => !INITIAL_TACTIC_FIELDS.includes(key))) {
+      fail('INVALID_SHAPE', `${field} contains an unexpected tactic field.`);
+    }
+    const clean = Object.create(null);
+    for (const key of keys) {
+      safeSet(clean, key, boundedString(
+        value[key], `${field}.${key}`, LIMITS.tacticValueChars, { empty: false },
+      ));
+    }
+    return clean;
+  }
+
+  function validateInitialTactics(value) {
+    if (value === null) return null;
+    if (!hasExactKeys(value, ['home', 'away'])) {
+      fail('INVALID_SHAPE', 'initialTactics must contain home and away only.');
+    }
+    return Object.freeze({
+      home: validateTacticSide(value.home, 'initialTactics.home'),
+      away: validateTacticSide(value.away, 'initialTactics.away'),
+    });
+  }
+
   function validateScrapeResult(value, expectedUrl = null, now = Date.now()) {
     if (!hasExactKeys(value, RESULT_KEYS)) {
       fail('INVALID_SHAPE', 'Scrape result has missing or unexpected fields.');
@@ -226,6 +259,7 @@
       narrative: boundedString(value.narrative, 'narrative', LIMITS.narrativeChars, { nullable: true }),
       telemetry: boundedString(value.telemetry, 'telemetry', LIMITS.telemetryChars, { nullable: true }),
       statistics: validateStatistics(value.statistics),
+      initialTactics: validateInitialTactics(value.initialTactics),
       homeTeam: boundedString(value.homeTeam, 'homeTeam', LIMITS.teamNameChars, { nullable: true }),
       awayTeam: boundedString(value.awayTeam, 'awayTeam', LIMITS.teamNameChars, { nullable: true }),
       url: canonicalUrl,
@@ -248,6 +282,7 @@
       narrative: null,
       telemetry: null,
       statistics: null,
+      initialTactics: null,
       homeTeam: null,
       awayTeam: null,
       url: canonicalUrl,

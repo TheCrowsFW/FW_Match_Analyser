@@ -1,11 +1,11 @@
 {
   "name": "fw-match-analyser",
   "private": true,
-  "version": "0.6.0-local",
+  "version": "0.8.0-local",
   "description": "Hardened local FinalWhistle Match Analyser browser extension",
   "scripts": {
-    "test": "node --test parser.test.js security.test.js presentation.test.js",
-    "test:syntax": "node --check background.js && node --check contracts.js && node --check parser.js && node --check presentation.js && node --check scraper.js && node --check viewer.js && node --check presentation.test.js && node --check security.test.js && node --check test/static-audit.js && node --check test/fixtures/render-fixture.js",
+    "test": "node --test parser.test.js security.test.js presentation.test.js scraper.test.js viewer.test.js analytics.test.js integration.test.js smoke.test.js",
+    "test:syntax": "node --check background.js && node --check contracts.js && node --check parser.js && node --check analytics.js && node --check presentation.js && node --check scraper.js && node --check viewer.js && node --check presentation.test.js && node --check security.test.js && node --check scraper.test.js && node --check viewer.test.js && node --check analytics.test.js && node --check integration.test.js && node --check smoke.test.js && node --check test/static-audit.js && node --check test/fixtures/render-fixture.js",
     "test:audit": "node test/static-audit.js",
     "verify": "npm run test:syntax && npm test && npm run test:audit"
   }

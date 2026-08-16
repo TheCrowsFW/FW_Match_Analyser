@@ -9,7 +9,7 @@
  * actions on FinalWhistle itself.
  */
 (function installScraper(root) {
-  if (root.FWMatchAnalyserScraper?.version === 1) return;
+  if (root.FWMatchAnalyserScraper?.version === root.FWAnalyserContracts?.CONTRACT_VERSION) return;
 
   const { CONTRACT_VERSION, LIMITS, canonicalMatchUrl } = root.FWAnalyserContracts || {};
   if (!canonicalMatchUrl || !LIMITS) throw new Error('Scraper contracts were not injected.');
@@ -183,6 +183,48 @@
     return Object.keys(stats).length ? stats : null;
   }
 
+  // The match page's pre-match summary is the only observed source for the five main
+  // tactics at kickoff. Narrative events report later changes only. These selectors are
+  // read-only and fail soft: a page-layout change leaves the seed null and adds a warning
+  // instead of guessing a starting state or blocking the rest of the scrape.
+  const INITIAL_TACTIC_FIELDS = new Map([
+    ['Team Mentality', 'mentality'],
+    ['Style of Play', 'style'],
+    ['Marking', 'marking'],
+    ['Defence Focus', 'defenceFocus'],
+    ['Preferred Side', 'preferredSide'],
+  ]);
+
+  function enumifyTactic(value) {
+    if (typeof value !== 'string') return null;
+    assertStringBudget(value, 'Initial tactic value', 200);
+    const token = value.trim().toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    if (!token) return null;
+    return assertStringBudget(token, 'Initial tactic token', LIMITS.tacticValueChars);
+  }
+
+  function extractInitialTactics() {
+    const home = Object.create(null);
+    const away = Object.create(null);
+    let valuesFound = 0;
+    for (const label of document.querySelectorAll('.tactics-label')) {
+      const field = INITIAL_TACTIC_FIELDS.get((label.textContent || '').trim());
+      if (!field) continue;
+      const row = label.parentElement;
+      const homeValue = enumifyTactic(
+        row?.querySelector('.text-end.fw-semibold, .text-end.tactic-side')?.textContent,
+      );
+      const awayValue = enumifyTactic(
+        row?.querySelector('.text-start.fw-semibold, .text-start.tactic-side')?.textContent,
+      );
+      if (homeValue) { home[field] = homeValue; valuesFound += 1; }
+      if (awayValue) { away[field] = awayValue; valuesFound += 1; }
+    }
+    return valuesFound ? { home, away } : null;
+  }
+
   function baseResult(url) {
     return {
       version: CONTRACT_VERSION,
@@ -193,6 +235,7 @@
       narrative: null,
       telemetry: null,
       statistics: null,
+      initialTactics: null,
       homeTeam: null,
       awayTeam: null,
       url,
@@ -222,6 +265,7 @@
       result.narrative = extractNarrative();
       result.telemetry = extractTelemetry();
       result.statistics = extractStats();
+      result.initialTactics = extractInitialTactics();
 
       if (!result.narrative) {
         result.errors.push('NARRATIVE_NOT_FOUND: Finish match playback with the page\'s skip-to-end control, then Scrape again.');
@@ -230,7 +274,32 @@
         result.errors.push('TELEMETRY_NOT_FOUND: Show telemetry on the match report, then Scrape again.');
       }
       if (!result.statistics) {
-        result.errors.push('STATISTICS_NOT_FOUND: Open the match Statistics tab once, then Scrape again.');
+        // Narrative and telemetry are the core inputs. Statistics are useful context,
+        // but their absence must not discard an otherwise valid analysis.
+        result.warnings.push('STATISTICS_NOT_FOUND: Open the match Statistics tab once to include site totals.');
+      }
+      if (!result.initialTactics) {
+        result.warnings.push('INITIAL_TACTICS_NOT_FOUND: Pre-match tactics summary was not found; kickoff settings remain unknown.');
+      }
+
+      // One narrative opportunity should map to one O_* telemetry start. A mismatch
+      // cannot be repaired here, but surfacing it before parsing prevents a partial DOM
+      // capture from looking silently authoritative. Counter-attacks are E_* boundaries,
+      // so they do not inflate this 1:1 count.
+      if (result.narrative) {
+        const narrativeCount = (result.narrative.match(/^Opportunity for /gm) || []).length;
+        if (narrativeCount === 0) {
+          result.errors.push('NARRATIVE_NO_OPPORTUNITIES: The captured narrative contains no opportunity lines.');
+        } else if (result.telemetry) {
+          const telemetryCount = (result.telemetry.match(/- O_[A-Z0-9_]+/g) || []).length;
+          if (telemetryCount !== narrativeCount) {
+            result.warnings.push(
+              `OPPORTUNITY_COUNT_MISMATCH: narrative has ${narrativeCount} ` +
+              `opportunit${narrativeCount === 1 ? 'y' : 'ies'}, telemetry has ${telemetryCount} ` +
+              `opportunity start${telemetryCount === 1 ? '' : 's'}; values may be misaligned.`,
+            );
+          }
+        }
       }
     } catch (error) {
       const code = error instanceof ScrapeError ? error.code : 'SCRAPE_FAILURE';

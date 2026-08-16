@@ -14,6 +14,7 @@ const {
   buildExportFilename,
   PHASE_WINDOWS,
   computePhaseWindows,
+  timelineScaleMax,
   buildTimelineMarkers,
   groupTirednessByPlayer,
 } = FWAnalyserPresentation;
@@ -230,12 +231,27 @@ function summarizePath(path) {
   const isCA = path?.kind === 'counterattack';
   const find  = type => pool.find(s => s.stepType === type);
 
-  const startPass = find('START_PASS');
-  const midDuel   = find('MID_DUEL');
+  // A blocked midfield pass can be followed by a recovered START_PASS/MID_DUEL pair.
+  // Pair them in sequence and use the last pair that actually advanced as the visible
+  // route, retaining earlier failures as subdued context.
+  const midPairs = [];
+  for (let i = 0; i < pool.length; i++) {
+    if (pool[i].stepType !== 'START_PASS') continue;
+    let duel = null;
+    for (let j = i + 1; j < pool.length && pool[j].stepType !== 'START_PASS'; j++) {
+      if (pool[j].stepType === 'MID_DUEL') { duel = pool[j]; break; }
+    }
+    midPairs.push({ pass: pool[i], duel });
+  }
+  const advancedPair = [...midPairs].reverse().find(pair =>
+    ['POSSESSION', 'WON'].includes(pair.duel?.outcome));
+  const primaryMidPair = advancedPair || midPairs[midPairs.length - 1] || null;
+  const startPass = primaryMidPair?.pass || find('START_PASS');
+  const midDuel   = primaryMidPair?.duel || find('MID_DUEL');
   const pbPass    = find('PB_PASS');
   const pbDuel    = find('PB_DUEL');
-  const shot      = find('SHOT');
-  const fkShot    = find('FK_SHOT');
+  const shot      = [...pool].reverse().find(s => s.stepType === 'SHOT');
+  const fkShot    = [...pool].reverse().find(s => s.stepType === 'FK_SHOT');
   const sp        = find('SP_PASS');
 
   const effectiveMid  = midDuel;
@@ -301,6 +317,14 @@ function summarizePath(path) {
     isPenalty: effectiveShot?.isPenalty || false,
     directShot,
     isLongBall,
+    earlierFailedPasses: midPairs
+      .filter(pair => pair !== primaryMidPair && !['POSSESSION', 'WON'].includes(pair.duel?.outcome))
+      .map(pair => ({
+        from: pair.pass?.from?.position || null,
+        to: pair.pass?.to?.position || pair.duel?.attacker?.position || null,
+        defender: pair.duel?.defender?.position || null,
+        outcome: pair.duel?.outcome || 'BLOCKED',
+      })),
   };
 }
 
@@ -475,10 +499,13 @@ function gLine(x1,y1,x2,y2,col,label,pct=.5,dashed=false,markerKind=null) {
     `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${col}" stroke-width="3.5" opacity=".12" stroke-linecap="round"${dash}/>`,
     `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${col}" stroke-width="1.5" opacity=".85" stroke-linecap="round"${dash}${markerEnd(markerKind)}/>`,
   ];
-  if (label) s.push(
-    `<rect x="${mx-14}" y="${my-7}" width="28" height="14" rx="2" fill="#030a14" opacity=".9"/>`,
-    `<text x="${mx}" y="${my}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="9" font-family="monospace" opacity=".9">${escapeHtml(label)}</text>`
-  );
+  if (label) {
+    const labelWidth = Math.max(28, String(label).length * 6 + 8);
+    s.push(
+      `<rect x="${mx-labelWidth/2}" y="${my-7}" width="${labelWidth}" height="14" rx="2" fill="#030a14" opacity=".9"/>`,
+      `<text x="${mx}" y="${my}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="9" font-family="monospace" opacity=".9">${escapeHtml(label)}</text>`
+    );
+  }
   return s.join('');
 }
 
@@ -526,6 +553,17 @@ function renderHighlightChain(path, paired = false) {
     const width = c.isCA ? 30 : 42;
     s.push(`<rect x="${bx-width/2}" y="${Y.start-9}" width="${width}" height="18" rx="3" fill="#030a14" opacity=".92" stroke="${col}" stroke-width="1"/>`);
     s.push(`<text x="${bx}" y="${Y.start}" text-anchor="middle" dominant-baseline="central" fill="${col}" font-size="9" font-family="monospace" font-weight="bold" letter-spacing="1">${label}</text>`);
+  }
+
+  for (const failed of c.earlierFailedPasses || []) {
+    if (!failed.from || !failed.to) continue;
+    const from = pXY(failed.from, side);
+    const to = nudgedXY(failed.to, side, [failed.from]);
+    s.push(`<g data-chain-context="earlier-failed-pass" opacity=".55">` +
+      gLine(from.x, from.y, to.x, to.y, CLR, 'blocked', .5, c.isCA, 'neutral') +
+      playerNode(from.x, from.y, failed.from, col) +
+      duelNode(to.x, to.y, col, defCol, failed.outcome, failed.to, failed.defender) +
+      `</g>`);
   }
 
   const DR = 14; // duel node radius for edge offsets
@@ -702,14 +740,22 @@ function buildPassSummary(opp) {
     const c = summarizePath(path);
     const col = path.side === 'home' ? HC : AC;
     const team = path.side === 'home' ? _match?.meta?.homeTeam : _match?.meta?.awayTeam;
-    const rows = [];
-    if (c.sP && c.mP) rows.push({
-      from: nameTag(c.sName, c.sP), to: nameTag(c.mName, c.mP), type:'Start', q: c.sQ,
-    });
-    if (c.pbP && c.rP) rows.push({
-      from: nameTag(c.pbName, c.pbP), to: nameTag(c.rName, c.rP),
-      type: c.isLongBall ? 'Long Ball' : 'Mid Action', q: c.pbQ,
-    });
+    let startPassNumber = 0;
+    const rows = (path.steps || [])
+      .filter(step => ['START_PASS', 'PB_PASS', 'SP_PASS', 'FK_PASS'].includes(step.stepType))
+      .map(step => {
+        if (step.stepType === 'START_PASS') startPassNumber += 1;
+        const type = step.stepType === 'START_PASS'
+          ? (startPassNumber === 1 ? 'Start' : 'Recovery')
+          : step.stepType === 'PB_PASS' ? (c.isLongBall ? 'Long Ball' : 'PB Action')
+          : step.stepType === 'SP_PASS' ? 'Corner' : 'Free Kick';
+        return {
+          from: nameTag(step.from?.name, step.from?.position),
+          to: nameTag(step.to?.name, step.to?.position),
+          type,
+          q: step.values?.pass?.value ?? null,
+        };
+      });
     if (c.shotQ) rows.push({
       from: nameTag(c.shName, c.shP), to: nameTag(c.gkName, 'GK'),
       type: c.directShot ? 'Mid Action' : 'PB Action', q: c.shotQ,
@@ -753,12 +799,23 @@ const OUT_CSS = {
   GOAL:'ob-goal', POST:'ob-post', SAVED:'ob-saved', FUMBLED:'ob-fumbled', MISSED:'ob-post',
   GK_INTERCEPT:'ob-intercept', BLOCKED:'ob-blocked', SHOT_BLOCKED:'ob-blocked', CORNER:'ob-corner',
   FOUL:'ob-foul', CLEARED:'ob-cleared', POSSESSION:'ob-won', WON:'ob-won', FREE_KICK:'ob-fk',
+  OFFSIDE:'ob-foul',
 };
 const OUT_LBL = {
   GOAL:'GOAL', POST:'post', SAVED:'saved', FUMBLED:'fumbled', MISSED:'missed wide',
   GK_INTERCEPT:'intercept', BLOCKED:'blocked', SHOT_BLOCKED:'shot blocked', CORNER:'corner',
   FOUL:'foul', CLEARED:'cleared', POSSESSION:'won', WON:'won', FREE_KICK:'free kick',
+  OFFSIDE:'offside',
 };
+
+function outcomeLabel(outcome, missType = null) {
+  if (outcome === 'MISSED') {
+    if (missType === 'narrow') return 'missed narrowly';
+    if (missType === 'wide') return 'missed wide';
+    return 'missed';
+  }
+  return OUT_LBL[outcome] || outcome || '';
+}
 
 function lv(label, qvObj) {
   // lv('Pass', {value:75, label:'superb'}) → "Pass: 75 superb", as a fixed-width slot so
@@ -788,7 +845,10 @@ function playerStatusAt(events, playerName, minute) {
   let injury = null, tiredness = null;
   for (const ev of events) {
     if (ev.minute != null && ev.minute > minute) break;
-    if (ev.type === 'HALF_TIME') { tiredness = null; continue; }
+    if (ev.type === 'HALF_TIME' || ev.type === 'EXTRA_TIME_BREAK') {
+      tiredness = null;
+      continue;
+    }
     if (ev.player?.name !== playerName) continue;
     if (ev.type === 'INJURY')    injury    = ev.severity;
     if (ev.type === 'TIREDNESS') tiredness = ev.level;
@@ -827,7 +887,7 @@ function renderStepDetail(opp) {
     const cls = STEP_TYPE_CSS[s.stepType] || 'stype-mid';
     const lbl = s.isPenalty ? 'PENALTY' : (STEP_TYPE_LBL[s.stepType] || s.stepType);
     const oc  = OUT_CSS[s.outcome]  || 'ob-won';
-    const ol  = OUT_LBL[s.outcome]  || (s.outcome||'');
+    const ol  = outcomeLabel(s.outcome, s.missType);
     const caCls = s.isCA ? ' ca-step' : '';
 
     let players = '';
@@ -839,6 +899,7 @@ function renderStepDetail(opp) {
           lv('Pass', v.pass),
           s.passHeight==='high' ? '<span class="flag-hi">high</span>' : null,
           (s.passType && s.passType!=='normal') ? `<span class="flag-pt">${escapeHtml(s.passType)}</span>` : null,
+          s.passerUnderPressure ? '<span class="flag-warn">rushed</span>' : null,
         ].filter(Boolean).join(' ');
         break;
       case 'MID_DUEL': case 'PB_DUEL': case 'SP_DUEL': case 'FK_DUEL':
@@ -865,7 +926,7 @@ function renderStepDetail(opp) {
           // These describe the shot itself (type/angle/situation), so they come before
           // Sh/Sa — trailing after Sa read as if they described the save instead.
           (s.shotType && s.shotType !== 'goal') ? `<span class="flag-pt">${escapeHtml(s.shotType)}</span>` : null,
-          s.shotAngle  ? '<span class="flag-warn">weak angle</span>' : null,
+          s.shotAngle  ? `<span class="${s.shotAngle === 'good' ? 'flag-pt' : 'flag-warn'}">${escapeHtml(s.shotAngle)} angle</span>` : null,
           s.oneOnOne   ? '<span class="flag-warn">1v1</span>'        : null,
           s.isLongShot ? '<span class="flag-pt">long</span>'         : null,
           lv('Sh', v.shot),
@@ -887,7 +948,10 @@ function renderStepDetail(opp) {
 // ─────────────────────────────────────────────────────────────────────────────
 // TACTICAL EVENTS  — substitutions, position/mentality/style changes, half time
 // ─────────────────────────────────────────────────────────────────────────────
-const TACTICAL_KINDS = new Set(['SUBSTITUTION','POSITION_CHANGE','MENTALITY_CHANGE','STYLE_CHANGE','ISOLATE','HALF_TIME']);
+const TACTICAL_KINDS = new Set([
+  'SUBSTITUTION','POSITION_CHANGE','MENTALITY_CHANGE','STYLE_CHANGE',
+  'PREFERRED_SIDE_CHANGE','ISOLATE','HALF_TIME','EXTRA_TIME_BREAK',
+]);
 
 function lastName(p) { return escapeHtml(p?.name?.split(' ').pop()) || '?'; }
 
@@ -923,6 +987,10 @@ function impactTag(ev) {
 
 function renderTacticalRow(ev) {
   if (ev.type === 'HALF_TIME') return `<div class="tac-half">— HALF TIME —</div>`;
+  if (ev.type === 'EXTRA_TIME_BREAK') {
+    const label = ev.period === 'halfway' ? 'END OF FIRST EXTRA TIME' : 'EXTRA TIME';
+    return `<div class="tac-half">— ${label} —</div>`;
+  }
 
   // ISOLATE carries issuingTeam instead of team, so parseMatch never resolves its teamSide.
   let side = ev.teamSide;
@@ -947,7 +1015,11 @@ function renderTacticalRow(ev) {
       break;
     case 'STYLE_CHANGE':
       icon = '⚙';
-      text = `Style <span class="p-arr">→</span> ${escapeHtml(ev.style)}${impactTag(ev)}`;
+      text = `Middle order <span class="p-arr">→</span> ${escapeHtml(ev.style)}${impactTag(ev)}`;
+      break;
+    case 'PREFERRED_SIDE_CHANGE':
+      icon = '⚙';
+      text = `Preferred side <span class="p-arr">→</span> ${escapeHtml(ev.preferredSide)}${impactTag(ev)}`;
       break;
     case 'ISOLATE':
       icon = '🎯';
@@ -979,12 +1051,13 @@ function buildTimeline(match) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// MATCH TIMELINE  — horizontal 0-90' summary above the opportunity list
+// MATCH TIMELINE  — horizontal regulation/extra-time summary above the opportunity list
 // (adopted from upstream 0.2.6, rebuilt on our pin/hover model + accessibility)
 // ─────────────────────────────────────────────────────────────────────────────
 const TL_W = 1000, TL_H = 60, TL_PAD = 16, TL_AXIS_Y = 30;
 // FinalWhistle's narrative only ever emits a plain integer minute — the parser has no
-// stoppage-time token, so markers clamp into 0-90 (see presentation.clampMinute). If the
+// stoppage-time token, so regulation markers clamp into 0–90 and observed extra-time
+// opportunities expand the scale to 120 (see presentation.clampMinute/timelineScaleMax). If the
 // parser ever starts exposing stoppage minutes, the clamp is the one spot to revisit.
 function tlX(fraction) { return TL_PAD + fraction * (TL_W - TL_PAD * 2); }
 
@@ -1028,7 +1101,7 @@ function timelineMarkerGeometry(width, pad) {
 
 function timelineMarkerTip(marker) {
   const opp = _match?.opportunities?.[marker.idx];
-  const outLbl = (OUT_LBL[opp?.finalOutcome] || opp?.finalOutcome || '').toUpperCase();
+  const outLbl = outcomeLabel(opp?.finalOutcome, opp?.finalMissType).toUpperCase();
   const teamName = marker.teamSide === 'home'
     ? (_match?.meta?.homeTeam || 'Home') : (_match?.meta?.awayTeam || 'Away');
   return `${marker.minute}' · ${truncateDisplay(teamName, 40)} · ${outLbl}`;
@@ -1036,19 +1109,28 @@ function timelineMarkerTip(marker) {
 
 function renderMatchTimeline() {
   const markers = tlAssignLanes(timelineMarkerGeometry(TL_W, TL_PAD), TL_AXIS_Y, 20, 7);
+  const scaleMax = timelineScaleMax(_match?.opportunities);
   const s = [];
   s.push(`<line x1="${TL_PAD}" y1="${TL_AXIS_Y}" x2="${TL_W - TL_PAD}" y2="${TL_AXIS_Y}" stroke="#1e2c47" stroke-width="2"/>`);
 
   // Half-time divider
-  const htX = tlX(45 / 90);
+  const htX = tlX(45 / scaleMax);
   s.push(`<line x1="${htX}" y1="6" x2="${htX}" y2="${TL_H - 10}" stroke="#3a4a6a" stroke-width="1.5" stroke-dasharray="3,3"/>`);
   const ht = htScoreLabel(_match);
   if (ht) s.push(`<text x="${htX}" y="10" text-anchor="middle" font-size="9" fill="#8a9ab0" font-family="monospace">${escapeHtml(ht)}</text>`);
 
   // Minute labels
   s.push(`<text x="${TL_PAD}" y="${TL_H - 2}" text-anchor="start" font-size="10" fill="#5a6f8c" font-family="monospace">0'</text>`);
-  s.push(`<text x="${TL_W / 2}" y="${TL_H - 2}" text-anchor="middle" font-size="10" fill="#5a6f8c" font-family="monospace">45'</text>`);
-  s.push(`<text x="${TL_W - TL_PAD}" y="${TL_H - 2}" text-anchor="end" font-size="10" fill="#5a6f8c" font-family="monospace">90'</text>`);
+  s.push(`<text x="${htX}" y="${TL_H - 2}" text-anchor="middle" font-size="10" fill="#5a6f8c" font-family="monospace">45'</text>`);
+  if (scaleMax > 90) {
+    const regulationX = tlX(90 / scaleMax);
+    const extraHalfX = tlX(105 / scaleMax);
+    s.push(`<line x1="${regulationX}" y1="6" x2="${regulationX}" y2="${TL_H - 10}" stroke="#6f82a0" stroke-width="1.5" stroke-dasharray="3,3"/>`);
+    s.push(`<line x1="${extraHalfX}" y1="10" x2="${extraHalfX}" y2="${TL_H - 10}" stroke="#3a4a6a" stroke-width="1" stroke-dasharray="2,3"/>`);
+    s.push(`<text x="${regulationX}" y="${TL_H - 2}" text-anchor="middle" font-size="10" fill="#5a6f8c" font-family="monospace">90'</text>`);
+    s.push(`<text x="${extraHalfX}" y="${TL_H - 2}" text-anchor="middle" font-size="10" fill="#5a6f8c" font-family="monospace">105'</text>`);
+  }
+  s.push(`<text x="${TL_W - TL_PAD}" y="${TL_H - 2}" text-anchor="end" font-size="10" fill="#5a6f8c" font-family="monospace">${scaleMax}'</text>`);
 
   // Markers — plain markers first, goals last, so a goal always paints on top of a
   // same-minute non-goal marker instead of risking being hidden underneath it.
@@ -1085,7 +1167,7 @@ function renderMatchTimeline() {
 const OUT_COL = {
   GOAL: GOLD, POST:'#d4954a', SAVED:'#999', FUMBLED:'#e0895a', MISSED:'#d4954a',
   GK_INTERCEPT:'#d4a850', BLOCKED:'#8a6acd', SHOT_BLOCKED:'#8a6acd', CORNER:'#4a8acd',
-  FOUL:'#c8902a', CLEARED:'#8a9ab0', POSSESSION:'#8a9ab0', WON:'#8a9ab0',
+  FOUL:'#c8902a', OFFSIDE:'#c8902a', CLEARED:'#8a9ab0', POSSESSION:'#8a9ab0', WON:'#8a9ab0',
 };
 
 function renderOppList(match) {
@@ -1107,7 +1189,7 @@ function renderOppList(match) {
 
     const outCol = OUT_COL[opp.finalOutcome] || '#8a9ab0';
     const isPenalty = opp.steps.some(s => s.isPenalty);
-    const outLbl = (OUT_LBL[opp.finalOutcome] || '') + (isPenalty ? ' (pen)' : '');
+    const outLbl = outcomeLabel(opp.finalOutcome, opp.finalMissType) + (isPenalty ? ' (pen)' : '');
 
     const pinned = idx === _pinnedIdx;
     const expanded = pinned && $(`steps-${idx}`)?.classList.contains('open');
@@ -1166,7 +1248,12 @@ function buildTypeCounts(opportunities, stepTypes, classify) {
       if (!stepTypes.includes(s.stepType)) return;
       const key = classify(s);
       if (!key) return;
-      counts[opp.teamSide][key] = (counts[opp.teamSide][key] || 0) + 1;
+      // Credit the side that actually performed the step — on a counter-attack the
+      // opportunity's starting side is the team that just got countered. Same rule
+      // the Phases tab already uses.
+      const side = s.attackingSide || opp.teamSide;
+      if (!counts[side]) return;
+      counts[side][key] = (counts[side][key] || 0) + 1;
     });
   });
   return counts;
@@ -1202,14 +1289,20 @@ function renderLongBallSummary(opportunities) {
 // Built directly instead: every pass step whose receiver plays FW, grouped by the lane
 // the pass came FROM (using the same LANE_MAP the pitch view already uses) and by
 // whether it was a high or low ball.
-const PASS_STEP_TYPES_FOR_STATS = ['START_PASS','PB_PASS','SP_PASS','FK_PASS'];
+// One pass-step list shared by the FW-delivery stats and the assist inference further
+// down — upstream 0.3.0 spotted this exact array declared twice in this file (an
+// inherited duplication); consolidated to one.
+const PASS_STEP_TYPES = ['START_PASS','PB_PASS','SP_PASS','FK_PASS'];
 function buildFWDelivery(opportunities) {
   const laneCounts = { home: safeDict(), away: safeDict() };
   const heightCounts = { home: safeDict(), away: safeDict() };
   opportunities.forEach(opp => {
     opp.steps.forEach(s => {
-      if (!PASS_STEP_TYPES_FOR_STATS.includes(s.stepType) || s.to?.position !== 'FW') return;
-      const side = opp.teamSide;
+      if (!PASS_STEP_TYPES.includes(s.stepType) || s.to?.position !== 'FW') return;
+      // Credit the side that actually made the pass — on a counter-attack the
+      // opportunity's starting side is the team that just got countered.
+      const side = s.attackingSide || opp.teamSide;
+      if (!laneCounts[side]) return;
       const fromLane = lane(s.from?.position);
       laneCounts[side][fromLane] = (laneCounts[side][fromLane] || 0) + 1;
       const h = s.passHeight === 'high' ? 'high' : 'low';
@@ -1251,19 +1344,30 @@ function renderFWDelivery(opportunities) {
 // "does chain quality predict goals" is asking, instead of one ambiguous number.
 const OFFENSE_KEYS = ['pass', 'reception', 'shot'];
 const DEFENSE_KEYS = ['assistance', 'tackle', 'gkSave'];
-function sumStepValues(opp, keys) {
+function sumStepValues(steps, keys) {
   let total = 0;
-  opp.steps.forEach(s => {
+  steps.forEach(s => {
     const v = s.values || {};
     keys.forEach(k => { if (v[k]?.value != null) total += v[k].value; });
   });
   return total;
 }
 function renderQualityScatter(opportunities) {
-  const pts = opportunities.map(o => ({
-    off: sumStepValues(o, OFFENSE_KEYS), def: sumStepValues(o, DEFENSE_KEYS),
-    goal: o.hasGoal, shot: o.hasShot, side: o.teamSide,
-  }));
+  // One dot per attacking PATH, not per opportunity — a countered possession holds two
+  // opposite-direction attacks, and pooling their values into one dot credited to the
+  // starting side blurred exactly the offense-vs-defense signal this chart plots.
+  const pts = [];
+  opportunities.forEach(o => {
+    getPossessionPaths(o).forEach(path => {
+      pts.push({
+        off: sumStepValues(path.steps, OFFENSE_KEYS),
+        def: sumStepValues(path.steps, DEFENSE_KEYS),
+        goal: path.steps.some(s => s.outcome === 'GOAL'),
+        shot: path.steps.some(s => s.stepType === 'SHOT' || s.stepType === 'FK_SHOT'),
+        side: path.side,
+      });
+    });
+  });
   if (pts.length < 6) return '';
 
   const W = 320, H = 220, PL = 20, PR = 14, PT = 10, PB = 24;
@@ -1290,7 +1394,7 @@ function renderQualityScatter(opportunities) {
   s.push(`<text x="0" y="0" text-anchor="middle" font-size="9" fill="#5a6f8c" font-family="monospace" letter-spacing="1" transform="translate(11 ${(PT+H-PB)/2}) rotate(-90)">DEFENSE (assist + tackle + save) →</text>`);
 
   return `<div class="dist-title">Offense vs Defense</div>
-    <div class="qt-hint">One dot per opportunity. X = attacking side's execution, Y = defending side's resistance
+    <div class="qt-hint">One dot per attacking path — a countered possession contributes one dot per side. X = attacking side's execution, Y = defending side's resistance
       (assistance/tackle/save — higher is <em>better for the defense</em>). Gold = goal, bright = reached a shot,
       faint = didn't. If the theory holds, gold dots should cluster bottom-right — strong offense, weak defense.</div>
     <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;background:#050b14;border-radius:6px;border:1px solid #1a2540">${s.join('')}</svg>`;
@@ -1389,7 +1493,7 @@ function renderPhaseStats(match) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SQUAD  — tiredness/subs/position/mentality & style changes, split by team
+// TACTICS  — initial settings plus observed changes, tiredness, substitutions, and moves
 // (adopted from upstream 0.2.6; purely a re-presentation of tacticalEvents the
 // parser already extracts — no new scraping surface)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1406,6 +1510,37 @@ function renderTirednessGroup(g, col) {
   </div>`;
 }
 
+function renderTacticalPhaseRow(phase, col) {
+  const period = phase.endMinute != null
+    ? `${phase.startMinute}–${phase.endMinute}'`
+    : `${phase.startMinute}'+`;
+  const ts = phase.state.teamState;
+  const tacticRows = [
+    ['Mentality', ts.mentality],
+    ['Style of Play', ts.style],
+    ['Middle order', ts.middleOrder],
+    ['Marking', ts.marking],
+    ['Defence Focus', ts.defenceFocus],
+    ['Preferred Side', ts.preferredSide],
+  ].map(([label, value]) =>
+    `<span><b>${escapeHtml(label)}:</b> ${escapeHtml(value || '—')}</span>`).join('');
+  const changes = phase.triggeredBy.length
+    ? phase.triggeredBy.map(renderTacticalRow).join('')
+    : '<div class="qt-hint">Initial state — no tactical changes observed yet.</div>';
+  return `<div style="margin-bottom:8px;padding:6px 8px;border-left:2px solid ${col};background:#0d1526">
+    <div style="font-size:11px;color:${col};font-weight:700">${escapeHtml(period)}</div>
+    <div class="tactic-values" style="margin:4px 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:3px 10px;font-size:10px;color:#8fa8c8">${tacticRows}</div>
+    ${changes}
+  </div>`;
+}
+
+function renderTacticalPhasesSection(match, side, col) {
+  const phases = match?.tacticalPhases?.[side] || [];
+  if (!phases.length) return '';
+  return `<div class="dist-title">Tactical Phases (${phases.length})</div>` +
+    phases.map(phase => renderTacticalPhaseRow(phase, col)).join('');
+}
+
 function renderSquadColumn(match, side) {
   const events = (match.tacticalEvents || []).filter(ev => ev.teamSide === side);
   const byMinute = (a, b) => (a.minute ?? 0) - (b.minute ?? 0);
@@ -1413,7 +1548,9 @@ function renderSquadColumn(match, side) {
   const tiredness  = groupTirednessByPlayer(events.filter(ev => ev.type === 'TIREDNESS'));
   const subs       = events.filter(ev => ev.type === 'SUBSTITUTION').sort(byMinute);
   const posChanges = events.filter(ev => ev.type === 'POSITION_CHANGE').sort(byMinute);
-  const mentaStyle = events.filter(ev => ev.type === 'MENTALITY_CHANGE' || ev.type === 'STYLE_CHANGE').sort(byMinute);
+  const tacticChanges = events.filter(ev =>
+    ev.type === 'MENTALITY_CHANGE' || ev.type === 'STYLE_CHANGE' ||
+    ev.type === 'PREFERRED_SIDE_CHANGE').sort(byMinute);
 
   const teamName = side === 'home' ? (match.meta?.homeTeam || 'Home') : (match.meta?.awayTeam || 'Away');
   const col = side === 'home' ? HC : AC;
@@ -1423,10 +1560,11 @@ function renderSquadColumn(match, side) {
 
   let html = `<div style="flex:1;min-width:0">`;
   html += `<div class="ps-team" style="color:${col};border-color:${col}44">${escapeHtml(truncateDisplay(teamName, 40))}</div>`;
+  html += renderTacticalPhasesSection(match, side, col);
   html += section('Tiredness', tiredness.length, tiredness.map(g => renderTirednessGroup(g, col)).join(''), 'No tiredness reports.');
   html += section('Substitutions', subs.length, subs.map(renderTacticalRow).join(''), 'No substitutions.');
   html += section('Position Changes', posChanges.length, posChanges.map(renderTacticalRow).join(''), 'No position changes.');
-  html += section('Mentality & Style', mentaStyle.length, mentaStyle.map(renderTacticalRow).join(''), 'No mentality/style changes.');
+  html += section('Tactic Changes', tacticChanges.length, tacticChanges.map(renderTacticalRow).join(''), 'No tactic changes observed.');
   html += `</div>`;
   return html;
 }
@@ -1489,13 +1627,121 @@ function setHighlight(chainHtml, dim = false) {
   const highlight = $('chain-highlight');
   if (!highlight) return; // pitch not built yet — nothing to highlight
   highlight.innerHTML = chainHtml;
-  const op = dim ? '0.15' : '1';
+  const op = dim ? '0.04' : '1';
   const homeFlow = $('flow-home'), awayFlow = $('flow-away');
   if (homeFlow) homeFlow.style.opacity = op;
   if (awayFlow) awayFlow.style.opacity = op;
 }
 let _hoveredIdx  = null;
 let _pinnedIdx   = null;
+
+function narrativeContexts(narrative, unknownLines, radius = 3) {
+  const sourceLines = String(narrative || '').split(/\r?\n/);
+  let searchFrom = 0;
+  return (unknownLines || []).map((entry, index) => {
+    const target = String(entry?.line ?? entry).trim();
+    let lineIndex = sourceLines.findIndex((line, i) =>
+      i >= searchFrom && line.trim() === target);
+    if (lineIndex < 0) lineIndex = sourceLines.findIndex(line => line.trim() === target);
+    if (lineIndex < 0) return { minute: entry?.minute ?? null, line: target, context: [] };
+    searchFrom = lineIndex + 1;
+    const start = Math.max(0, lineIndex - radius);
+    const end = Math.min(sourceLines.length, lineIndex + radius + 1);
+    return {
+      minute: entry?.minute ?? null,
+      line: target,
+      context: sourceLines.slice(start, end).map((line, offset) => ({
+        sourceLine: start + offset + 1,
+        unrecognized: start + offset === lineIndex,
+        text: line,
+      })),
+      occurrence: index + 1,
+    };
+  });
+}
+
+function buildDiagnosticReport(scrape = _currentScrape, match = _match) {
+  const validation = match?.validation || {};
+  const manifestVersion = chrome.runtime?.getManifest?.().version || 'unknown';
+  const scrapedDate = new Date(scrape?.scrapedAt);
+  const scrapedAt = Number.isNaN(scrapedDate.getTime())
+    ? String(scrape?.scrapedAt || 'unknown') : scrapedDate.toISOString();
+  const finalScore = match?.meta?.finalScore;
+  const unknownNarrative = validation.unknownNarrativeLines || [];
+  const details = {
+    extensionVersion: manifestVersion,
+    matchUrl: scrape?.url || 'unknown',
+    scrapedAt,
+    homeTeam: match?.meta?.homeTeam || scrape?.homeTeam || 'unknown',
+    awayTeam: match?.meta?.awayTeam || scrape?.awayTeam || 'unknown',
+    finalScore: finalScore ? `${finalScore.home ?? '?'}-${finalScore.away ?? '?'}` : 'unknown',
+    validationConfidence: validation.confidence || 'unknown',
+    opportunityCounts: {
+      narrative: validation.narrativeOpportunityCount ?? null,
+      telemetry: validation.telemetryOpportunityCount ?? null,
+      matched: validation.matchedBlocks?.length ?? null,
+    },
+  };
+  const diagnostics = {
+    scrapeErrors: scrape?.errors || [],
+    scrapeWarnings: scrape?.warnings || [],
+    parserWarnings: match?.warnings || [],
+    unknownNarrativeLines: unknownNarrative,
+    narrativeContexts: narrativeContexts(scrape?.narrative, unknownNarrative),
+    unmatchedNarrativeBlocks: validation.unmatchedNarrativeBlocks || [],
+    unusedTelemetryBlocks: validation.unusedTelemetryBlocks || [],
+    phaseMismatches: validation.phaseMismatches || [],
+    unresolvedTacticalEvents: validation.unresolvedTacticalEvents || [],
+  };
+  return [
+    '# FinalWhistle Match Analyser diagnostic',
+    '',
+    'This compact report contains parser diagnostics and nearby or structural narrative context, not the complete match narrative.',
+    '',
+    '## Match',
+    '',
+    ...Object.entries(details).map(([key, value]) =>
+      `- ${key}: ${typeof value === 'object' ? JSON.stringify(value) : value}`),
+    '',
+    '## Diagnostics',
+    '',
+    '    ' + JSON.stringify(diagnostics, null, 2).replace(/\n/g, '\n    '),
+    '',
+  ].join('\n');
+}
+
+async function writeClipboardText(text) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand('copy');
+  textarea.remove();
+  if (!copied) throw new Error('Clipboard copy was rejected by the browser.');
+}
+
+async function copyDiagnostics(button) {
+  const originalLabel = button.textContent;
+  button.disabled = true;
+  try {
+    await writeClipboardText(buildDiagnosticReport());
+    button.textContent = 'Copied!';
+  } catch (error) {
+    console.error('Could not copy diagnostics', error);
+    button.textContent = 'Copy failed';
+  }
+  setTimeout(() => {
+    button.textContent = originalLabel;
+    button.disabled = false;
+  }, 1800);
+}
 
 function showErrors(errors, warnings) {
   let html = '';
@@ -1504,8 +1750,12 @@ function showErrors(errors, warnings) {
   if (errors?.length)
     html += `<div class="err-banner">${errors.map(e=>`<div>${escapeHtml(e)}</div>`).join('')}</div>`;
   if (warnings?.length)
-    html += `<div class="warn-banner">${warnings.map(w=>`<span class="tag-warn">WARN</span> ${escapeHtml(w)}`).join('<br>')}</div>`;
+    html += `<div class="warn-banner"><div class="warn-banner-row"><div class="warn-messages">${warnings.map(w=>`<span class="tag-warn">WARN</span> ${escapeHtml(w)}`).join('<br>')}</div><button type="button" class="copy-diagnostics" id="btn-copy-diagnostics" title="Copy a compact troubleshooting report">Copy diagnostics</button></div></div>`;
   $('errors').innerHTML = html;
+  const copyButton = $('btn-copy-diagnostics');
+  if (warnings?.length && copyButton) {
+    copyButton.addEventListener('click', () => copyDiagnostics(copyButton));
+  }
 }
 
 // ── Scorers / assists (for the header) ───────────────────────────────────────────
@@ -1513,7 +1763,6 @@ function showErrors(errors, warnings) {
 // the goal whose target is the scorer (the pass that actually put them through), which
 // covers the normal case (PB_PASS/SP_PASS/FK_PASS/START_PASS → shot) and naturally comes
 // back null for solo efforts (dribble from deep, direct free kick) where no such pass exists.
-const PASS_STEP_TYPES = ['START_PASS','PB_PASS','SP_PASS','FK_PASS'];
 function findAssist(opp, goalStep) {
   const shooterName = goalStep.shooter?.name;
   if (!shooterName) return null;
@@ -1586,6 +1835,125 @@ function renderScorersRow(scorers) {
   return html;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// ANALYSIS TAB  (adopted from upstream 0.3.0/0.4.0, rendering over FWAnalytics)
+// ─────────────────────────────────────────────────────────────────────────────
+// Pure rendering over analytics.js's plain data — no analysis logic lives here. Numbers
+// and neutral deltas only: nowhere in this section does a "good tactic" / "successful
+// change" verdict get attached to a comparison (analytics.js's own explicit constraint)
+// — that judgment is left to the reader, not asserted by the UI.
+
+function fmtDelta(n) { return n == null ? '—' : (n >= 0 ? '+' : '') + n; }
+
+// Takes the already-computed `perf` array and the index into it, rather than calling
+// FWAnalytics.compareAdjacentPhases(match, side, phaseId) — that function independently
+// re-runs phasePerformance() (which itself re-runs turnoverAnalysis() over every
+// opportunity) from scratch on every call. Called once per phase card, that would turn
+// "compute phasePerformance for this side" into an O(phases) repeat of the same
+// whole-match computation for no different result — the delta here is simple
+// subtraction over two rows analytics already handed back once.
+function renderPhaseComparisonCard(perfRow, prevPerfRow, col) {
+  const period = perfRow.endMinute != null ? `${perfRow.startMinute}–${perfRow.endMinute}'` : `${perfRow.startMinute}'+`;
+  const deltaLine = prevPerfRow
+    ? `<div class="qt-hint">Δ vs previous phase: opportunities ${fmtDelta(perfRow.ownOpportunities - prevPerfRow.ownOpportunities)}, shots ${fmtDelta(perfRow.ownShots - prevPerfRow.ownShots)}, shots conceded ${fmtDelta(perfRow.opponentShots - prevPerfRow.opponentShots)}</div>`
+    : '';
+  const degradedTag = perfRow.confidence === 'degraded' ? ' · <span title="Telemetry alignment is degraded for part of this match">⚠ degraded</span>' : '';
+  return `<div style="margin-bottom:8px;padding:6px 8px;border-left:2px solid ${col};background:#0d1526">
+    <div style="font-size:11px;color:${col};font-weight:700">${escapeHtml(period)}</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:2px 12px;font-size:11px;margin:4px 0">
+      <span>Opportunities: <b>${perfRow.ownOpportunities}</b> / ${perfRow.opponentOpportunities}</span>
+      <span>PB entries: <b>${perfRow.ownPBEntries}</b> / ${perfRow.opponentPBEntries}</span>
+      <span>Shots: <b>${perfRow.ownShots}</b> / ${perfRow.opponentShots}</span>
+      <span>Goals: <b>${perfRow.ownGoals}</b> / ${perfRow.opponentGoals}</span>
+    </div>
+    <div class="qt-hint">${perfRow.sampleSize} opportunit${perfRow.sampleSize===1?'y':'ies'} in this phase — ${escapeHtml(perfRow.confidenceHint || '')}${degradedTag}</div>
+    ${deltaLine}
+  </div>`;
+}
+
+function renderPhaseComparisonSection(match, side, col) {
+  const perf = FWAnalytics.phasePerformance(match, side); // computed once, reused for every card below
+  if (!perf.length) return '';
+  return `<div class="dist-title">Tactical Phase Comparison (${perf.length})</div>` +
+    `<div class="qt-hint">Own / Opponent counts per material tactical-state phase (see the Tactics tab for what changed at each boundary). The Δ line is a neutral numeric comparison against the previous phase, not a verdict on whether the change helped.</div>` +
+    perf.map((p, i) => renderPhaseComparisonCard(p, i > 0 ? perf[i - 1] : null, col)).join('');
+}
+
+function renderFunnelSection(match) {
+  const funnel = FWAnalytics.opportunityFunnel(match);
+  const row = (label, home, away, homeTotal, awayTotal) => {
+    const hp = homeTotal ? Math.round(home / homeTotal * 100) : 0;
+    const ap = awayTotal ? Math.round(away / awayTotal * 100) : 0;
+    return statBarRow(label, `${home} (${hp}%)`, `${away} (${ap}%)`, home, away);
+  };
+  let html = `<div class="dist-title">Opportunity Funnel</div>`;
+  html += `<div class="qt-hint">Where each side's opportunities progressed to, using the step model directly (not narrative keyword guessing). Percentages are of that side's own total.</div>`;
+  html += row('Total opportunities', funnel.home.total, funnel.away.total, funnel.home.total, funnel.away.total);
+  html += row('Reached midfield duel', funnel.home.reachedMidfield, funnel.away.reachedMidfield, funnel.home.total, funnel.away.total);
+  html += row('Reached penalty box', funnel.home.reachedPenaltyBox, funnel.away.reachedPenaltyBox, funnel.home.total, funnel.away.total);
+  html += row('Shots', funnel.home.shots, funnel.away.shots, funnel.home.total, funnel.away.total);
+  html += row('Goals', funnel.home.goals, funnel.away.goals, funnel.home.total, funnel.away.total);
+  if (funnel.confidence === 'degraded')
+    html += `<div class="qt-hint">⚠ Telemetry alignment is degraded for part of this match — counts above are exact (they come from narrative outcomes, not telemetry values).</div>`;
+  return html;
+}
+
+function renderDefensiveBreakdownSection(match, side, col) {
+  const chains = FWAnalytics.defensiveFailureChains(match).filter(c => c.defendingSide === side);
+  const title = `<div class="dist-title">Defensive Breakdown — shots conceded (${chains.length})</div>`;
+  if (!chains.length) return title + `<div class="qt-hint">No shots conceded.</div>`;
+  const rows = chains.map(c => {
+    // Same .opp-row + data-idx convention the Opportunities list and timeline already
+    // use — reuses the existing document-level hover/click pitch-highlight delegation
+    // rather than duplicating any of the pitch rendering here.
+    const idx = (match.opportunities || []).findIndex(o => o.sequence === c.sequence);
+    const fail = c.firstFailedDefensiveStage;
+    const failTxt = fail
+      ? `${STEP_TYPE_LBL[fail.stepType] || fail.stepType} lost by ${fail.defender?.name?.split(' ').pop() || '?'}`
+      : 'no preceding duel lost (set piece / direct shot)';
+    const oc = OUT_COL[c.gkOutcome] || '#8a9ab0';
+    const ol = outcomeLabel(c.gkOutcome, c.missType);
+    return `<div class="opp-row ${side}" data-idx="${idx}">
+      <span class="opp-min" style="color:${col}">${c.minute}'</span>
+      <span style="font-size:11px;flex:1;padding:0 6px">${escapeHtml(failTxt)}</span>
+      <span style="font-size:12px;font-weight:600;color:${oc}">${escapeHtml(ol)}</span>
+    </div>`;
+  }).join('');
+  return title +
+    `<div class="qt-hint">One row per opponent shot. "First failed defensive stage" is the earliest duel the attacker won outright (never a raw value comparison) — set pieces/direct shots with no preceding duel show none. Hover or click a row to highlight it on the pitch.</div>` +
+    rows;
+}
+
+function renderAnalysisTab(match) {
+  if (!match?.opportunities?.length) return '<div class="no-data" style="padding:20px 0">No match data.</div>';
+  const homeName = match.meta?.homeTeam || 'Home', awayName = match.meta?.awayTeam || 'Away';
+  let html = `<div style="padding:8px;overflow-y:auto;flex:1">`;
+  html += renderFunnelSection(match);
+  html += `<div class="ps-team" style="color:${HC};border-color:${HC}44;margin-top:14px">${escapeHtml(homeName)}</div>`;
+  html += renderPhaseComparisonSection(match, 'home', HC);
+  html += renderDefensiveBreakdownSection(match, 'home', HC);
+  html += `<div class="ps-team" style="color:${AC};border-color:${AC}44;margin-top:14px">${escapeHtml(awayName)}</div>`;
+  html += renderPhaseComparisonSection(match, 'away', AC);
+  html += renderDefensiveBreakdownSection(match, 'away', AC);
+  html += `</div>`;
+  return html;
+}
+
+// Runs an optional secondary panel's render function and writes its HTML into the given
+// panel element — but if it throws, the panel shows a small, clearly-labeled, escaped
+// error message instead of taking the rest of render() down with it. Never silent: the
+// real error still goes to console.error for debugging. (Adopted from upstream 0.4.0.)
+function renderPanelSafely(panelId, label, renderFn) {
+  const el = $(panelId);
+  try {
+    const html = renderFn();
+    if (el) el.innerHTML = html;
+  } catch (e) {
+    console.error(`${label} panel render error`, e);
+    if (el) el.innerHTML = `<div class="err-banner">${escapeHtml(label)} unavailable: ${escapeHtml(String(e?.message || 'render error'))}</div>`;
+  }
+}
+
 function render(scrape) {
   _hoveredIdx = null;
   _pinnedIdx = null;
@@ -1617,7 +1985,12 @@ function render(scrape) {
   const parseErrors = [];
   if (scrape.narrative) {
     try {
-      _match = parseMatch(scrape.telemetry||'', scrape.narrative);
+      _match = parseMatch(scrape.telemetry||'', scrape.narrative,
+        {
+          homeTeam: scrape.homeTeam,
+          awayTeam: scrape.awayTeam,
+          initialTactics: scrape.initialTactics,
+        });
       parseWarnings = _match.warnings || [];
       _statusEvents = [...(_match.tacticalEvents||[])].sort((a,b) => (a.minute??0) - (b.minute??0));
       _statusCache.clear();
@@ -1665,14 +2038,19 @@ function render(scrape) {
   }
 
   // Site statistics remain useful even if the narrative parser fails.
-  $('panel-stats').innerHTML = renderStats(
+  // Stats / Phases / Tactics / Analysis are independent secondary panels — a bug in any
+  // ONE of them (most likely Analysis, the newest and most complex) must not blank out
+  // the others or stop the pitch from building below. Each degrades to a locally-scoped,
+  // escaped error message in its own panel (see renderPanelSafely).
+  renderPanelSafely('panel-stats', 'Statistics', () => renderStats(
     scrape.statistics,
     scrape.homeTeam,
     scrape.awayTeam,
     _match?.opportunities || [],
-  );
-  $('panel-phases').innerHTML = renderPhaseStats(_match);
-  $('panel-squad').innerHTML = renderSquadTab(_match);
+  ));
+  renderPanelSafely('panel-phases', 'Phases', () => renderPhaseStats(_match));
+  renderPanelSafely('panel-squad', 'Tactics', () => renderSquadTab(_match));
+  renderPanelSafely('panel-analysis', 'Analysis', () => renderAnalysisTab(_match));
 
   if (!_match?.opportunities?.length) {
     $('opp-list').innerHTML = `<div class="no-data">${scrape.narrative ? 'Parse failed.' : 'No match data.'}</div>`;
@@ -1968,7 +2346,7 @@ function exportSummaryLines(scope, opp) {
     ['Opportunity started by', opp.team || opp.teamSide || '?'],
     ['Score after', `${opp.scoreAfter?.home ?? 0}-${opp.scoreAfter?.away ?? 0}`],
     ['Final attacking path', finalTeam || finalSide || '?'],
-    ['Outcome', opp.finalOutcome || 'Unknown'],
+    ['Outcome', outcomeLabel(opp.finalOutcome, opp.finalMissType) || 'Unknown'],
     ['Paths', paths.map(path => path.kind === 'counterattack' ? 'Counter' : 'Starting').join(' + ')],
   ];
 }
@@ -2022,6 +2400,7 @@ function exportStepSummary(step) {
       metrics.push(exportQualityValue('Pass', values.pass));
       if (step.passHeight === 'high') metrics.push('high');
       if (step.passType && step.passType !== 'normal') metrics.push(truncateDisplay(step.passType, 18));
+      if (step.passerUnderPressure) metrics.push('rushed');
       break;
     case 'MID_DUEL': case 'PB_DUEL': case 'SP_DUEL': case 'FK_DUEL':
       route = `${exportPersonLabel(step.attacker)} vs ${exportPersonLabel(step.defender)}`;
@@ -2040,7 +2419,7 @@ function exportStepSummary(step) {
     case 'SHOT': case 'FK_SHOT':
       route = `${exportPersonLabel(step.shooter)} vs ${exportPersonLabel(step.gk)}`;
       if (step.shotType && step.shotType !== 'goal') metrics.push(truncateDisplay(step.shotType, 18));
-      if (step.shotAngle) metrics.push('weak angle');
+      if (step.shotAngle) metrics.push(`${truncateDisplay(step.shotAngle, 12)} angle`);
       if (step.oneOnOne) metrics.push('1v1');
       if (step.isLongShot) metrics.push('long');
       metrics.push(exportQualityValue('Sh', values.shot));
@@ -2053,7 +2432,7 @@ function exportStepSummary(step) {
     label: truncateDisplay(label, 14),
     route: truncateDisplay(route, 60),
     metrics: truncateDisplay(metrics.filter(Boolean).join(' · '), 90),
-    outcome: truncateDisplay(OUT_LBL[step?.outcome] || step?.outcome || '', 18),
+    outcome: truncateDisplay(outcomeLabel(step?.outcome, step?.missType), 18),
     isCA: step?.isCA === true,
   };
 }
@@ -2147,7 +2526,7 @@ function renderFullViewOpportunityList(x, y, width, height) {
       renderFullViewMiniChain(opp, x + 55, cursor + 15) +
       `<rect x="${x + 132}" y="${cursor + 6}" width="54" height="18" rx="2" fill="${startStyle.fill}" stroke="${startStyle.text}" stroke-opacity=".5"/>` +
       `<text x="${x + 159}" y="${cursor + 19}" text-anchor="middle" fill="${startStyle.text}" font-size="10" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(truncateDisplay(startStyle.label, 8))}</text>` +
-      `<text x="${x + 202}" y="${cursor + 20}" fill="${outcomeColor}" font-size="13" font-weight="600" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(truncateDisplay(OUT_LBL[opp.finalOutcome] || opp.finalOutcome || '', 18))}</text>` +
+      `<text x="${x + 202}" y="${cursor + 20}" fill="${outcomeColor}" font-size="13" font-weight="600" font-family="ui-sans-serif, system-ui, sans-serif">${escapeXmlText(truncateDisplay(outcomeLabel(opp.finalOutcome, opp.finalMissType), 18))}</text>` +
       (pinned ? `<text x="${x + width - 72}" y="${cursor + 20}" text-anchor="end" fill="#e8c468" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">PINNED ${index + 1}</text>` : '') +
       `<text x="${x + width - 12}" y="${cursor + 20}" text-anchor="end" fill="${opp.hasGoal ? GOLD : '#8a9ab0'}" font-size="12" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${escapeXmlText(score)}</text>` +
       `<line x1="${x}" y1="${cursor + 30}" x2="${x + width}" y2="${cursor + 30}" stroke="#0f1e35"/>`;
@@ -2258,10 +2637,13 @@ function renderFullViewLeftColumn() {
     `<text x="10" y="130" fill="#9fb0c4" font-size="14" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">FW ANALYSER · LOCAL</text>` +
     `<text x="590" y="130" text-anchor="end" fill="#5a6f8c" font-size="9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">SESSION-ONLY · FULL VIEW JPG</text>` +
     `<line x1="0" y1="145" x2="600" y2="145" stroke="#1a2540"/>` +
-    `<text x="18" y="177" fill="#e4e9f5" font-size="12" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">OPPORTUNITIES</text>` +
-    `<text x="132" y="177" fill="#8a9ab0" font-size="12" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">STATISTICS</text>` +
-    `<text x="230" y="177" fill="#8a9ab0" font-size="12" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">NARRATIVE</text>` +
-    `<text x="320" y="177" fill="#8a9ab0" font-size="12" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">TELEMETRY</text>` +
+    `<text x="18" y="177" fill="#e4e9f5" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">OPPORTUNITIES</text>` +
+    `<text x="122" y="177" fill="#8a9ab0" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">STATISTICS</text>` +
+    `<text x="204" y="177" fill="#8a9ab0" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">PHASES</text>` +
+    `<text x="262" y="177" fill="#8a9ab0" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">TACTICS</text>` +
+    `<text x="314" y="177" fill="#8a9ab0" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">ANALYSIS</text>` +
+    `<text x="384" y="177" fill="#8a9ab0" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">NARRATIVE</text>` +
+    `<text x="462" y="177" fill="#8a9ab0" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif" letter-spacing="1">TELEMETRY</text>` +
     `<line x1="10" y1="193" x2="112" y2="193" stroke="${HC}" stroke-width="2"/>` +
     `<line x1="0" y1="194" x2="600" y2="194" stroke="#1a2540"/>` +
     pill(10, 82, `Both (${_match.opportunities.length})`, 'both') +

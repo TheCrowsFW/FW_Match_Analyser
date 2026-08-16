@@ -7,18 +7,24 @@ const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
 const suppliedFiles = [
+  'analytics.js',
+  'analytics.test.js',
   'background.js',
   'icons/icon16.png',
   'icons/icon32.png',
   'icons/icon48.png',
   'icons/icon128.png',
+  'integration.test.js',
   'manifest.json',
   'package.json',
   'parser.js',
   'parser.test.js',
   'scraper.js',
+  'scraper.test.js',
+  'smoke.test.js',
   'viewer.html',
   'viewer.js',
+  'viewer.test.js',
 ];
 
 function read(relative) {
@@ -39,11 +45,12 @@ const pkg = JSON.parse(read('package.json'));
 const background = read('background.js');
 const contracts = read('contracts.js');
 const parser = read('parser.js');
+const analytics = read('analytics.js');
 const presentation = read('presentation.js');
 const scraper = read('scraper.js');
 const viewer = read('viewer.js');
 const html = read('viewer.html');
-const runtime = [background, contracts, parser, presentation, scraper, viewer].join('\n');
+const runtime = [background, contracts, parser, analytics, presentation, scraper, viewer].join('\n');
 
 assert.equal(manifest.manifest_version, 3);
 assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'storage']);
@@ -51,8 +58,8 @@ assert.equal(Object.hasOwn(manifest, 'host_permissions'), false);
 assert.equal(Object.hasOwn(manifest, 'content_scripts'), false);
 assert.equal(Object.hasOwn(manifest, 'externally_connectable'), false);
 assert.equal(manifest.background.service_worker, 'background.js');
-assert.equal(manifest.version, '0.6.0');
-assert.equal(manifest.version_name, '0.6.0-local');
+assert.equal(manifest.version, '0.8.0');
+assert.equal(manifest.version_name, '0.8.0-local');
 assert.equal(manifest.minimum_chrome_version, '102');
 assert.equal(
   manifest.content_security_policy.extension_pages,
@@ -64,7 +71,7 @@ assert.equal(Object.hasOwn(pkg, 'devDependencies'), false);
 assert.equal(Object.hasOwn(pkg, 'scripts') && typeof pkg.scripts.verify === 'string', true);
 
 const scriptSources = [...html.matchAll(/<script\s+src="([^"]+)"/g)].map(match => match[1]);
-assert.deepEqual(scriptSources, ['contracts.js', 'parser.js', 'presentation.js', 'viewer.js']);
+assert.deepEqual(scriptSources, ['contracts.js', 'parser.js', 'analytics.js', 'presentation.js', 'viewer.js']);
 for (const source of scriptSources) {
   assert.equal(/^https?:|^\/\//i.test(source), false, `remote script source: ${source}`);
   assert.equal(fs.existsSync(path.join(root, source)), true, `missing local script: ${source}`);

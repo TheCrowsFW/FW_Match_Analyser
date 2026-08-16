@@ -27,6 +27,9 @@ button.primary:hover{background:#6fb3d933}
 /* ── Banners ── */
 .err-banner{background:#1a0808;border-bottom:1px solid #5a1a1a;padding:6px 10px;font-size:13px;color:#ff8a80;flex-shrink:0}
 .warn-banner{background:#1a1500;border-bottom:1px solid #3a2e00;padding:4px 10px;font-size:12px;color:#d4b95a;flex-shrink:0}
+.warn-banner-row{display:flex;align-items:flex-start;gap:10px}.warn-messages{flex:1;min-width:0}
+.copy-diagnostics{flex:0 0 auto;border-color:#5b4a11;color:#ead579;background:#241c00;font-size:10px;padding:3px 7px}
+.copy-diagnostics:hover{background:#332800}.copy-diagnostics:disabled{opacity:.65;cursor:default}
 .tag-warn{font-size:11px;padding:0 4px;border-radius:2px;background:#2a2000;color:#d4b95a;border:1px solid #3a2e00;font-weight:700}
 
 /* ── Meta bar ──
@@ -57,7 +60,7 @@ button.primary:hover{background:#6fb3d933}
 /* ── Tabs ── */
 .tabs{display:flex;border-bottom:1px solid #1a2540;flex-shrink:0;padding:0 10px}
 .tab{padding:6px 10px;font-size:12px;letter-spacing:1px;text-transform:uppercase;cursor:pointer;border-bottom:2px solid transparent;color:#8a9ab0}
-.tab:focus-visible,.filter-pill:focus-visible{outline:2px solid #e8c468;outline-offset:-2px}
+.tab:focus-visible,.filter-pill:focus-visible,.copy-diagnostics:focus-visible{outline:2px solid #e8c468;outline-offset:-2px}
 .tab.active{border-bottom-color:#6fb3d9;color:#e4e9f5}
 .opp-summary{display:flex;align-items:center;gap:6px;font-size:12px;color:#8a9ab0;padding:4px 10px;background:#060d18;border-bottom:1px solid #1a2540;flex-shrink:0;letter-spacing:.5px}
 .filter-pill{font-size:11px;padding:2px 8px;border-radius:10px;border:1px solid #2a3a5a;color:#8a9ab0;cursor:pointer;white-space:nowrap;background:transparent}
@@ -160,14 +163,14 @@ button.primary:hover{background:#6fb3d933}
    Chain Detail rather than overlaying the opportunity list on the left. It grows with
    its content instead of scrolling internally, so the pitch reserves space to its left
    (via .pitch-wrap's padding) rather than centering underneath this column. */
-.right-overlay{position:absolute;top:10px;right:10px;display:flex;flex-direction:column;align-items:flex-end;gap:8px;width:380px;pointer-events:none}
+.right-overlay{position:absolute;top:10px;bottom:10px;right:10px;display:flex;flex-direction:column;align-items:flex-end;gap:8px;width:380px;pointer-events:none}
 .pass-summary{background:rgba(4,9,18,.94);border:1px solid #1a2540;border-radius:6px;padding:8px 10px;width:100%;max-height:50%;overflow-y:auto;pointer-events:none;font-size:12px;flex-shrink:0}
 .ps-title{font-size:10px;color:#8a9ab0;letter-spacing:2px;text-transform:uppercase;margin-bottom:5px;display:flex;justify-content:space-between}
 .ps-team{font-size:11px;letter-spacing:2px;text-transform:uppercase;padding:3px 0;border-bottom:1px solid}
 .ps-row{display:flex;align-items:center;gap:4px;padding:2px 0;border-bottom:1px solid #0a1525}
 .ps-route{font-size:12px;flex:1;white-space:nowrap}
 .ps-q{font-size:13px;font-weight:700;min-width:24px;text-align:right}
-.raw-panel{width:100%;border:1px solid #1a2540;border-radius:6px;background:rgba(5,11,20,.94);box-shadow:0 4px 12px rgba(0,0,0,.4);pointer-events:auto}
+.raw-panel{width:100%;min-height:0;flex:1;overflow-y:auto;border:1px solid #1a2540;border-radius:6px;background:rgba(5,11,20,.94);box-shadow:0 4px 12px rgba(0,0,0,.4);pointer-events:auto}
 .raw-panel pre{font-family:monospace;font-size:13px;line-height:1.6;padding:10px 12px;color:#9fb0c4;white-space:pre-wrap;word-break:break-all}
 
 /* ── Raw/Tele panels ── */
@@ -201,7 +204,8 @@ button.primary:hover{background:#6fb3d933}
       <div class="tab active" data-tab="opps" role="tab" tabindex="0" aria-selected="true">Opportunities</div>
       <div class="tab" data-tab="stats" role="tab" tabindex="0" aria-selected="false">Statistics</div>
       <div class="tab" data-tab="phases" role="tab" tabindex="0" aria-selected="false">Phases</div>
-      <div class="tab" data-tab="squad" role="tab" tabindex="0" aria-selected="false">Squad</div>
+      <div class="tab" data-tab="squad" role="tab" tabindex="0" aria-selected="false">Tactics</div>
+      <div class="tab" data-tab="analysis" role="tab" tabindex="0" aria-selected="false">Analysis</div>
       <div class="tab" data-tab="raw-narrative" role="tab" tabindex="0" aria-selected="false">Narrative</div>
       <div class="tab" data-tab="raw-telemetry" role="tab" tabindex="0" aria-selected="false">Telemetry</div>
     </div>
@@ -226,6 +230,7 @@ button.primary:hover{background:#6fb3d933}
     <div id="panel-stats" class="panel"><div class="no-data">No statistics.</div></div>
     <div id="panel-phases" class="panel"><div class="no-data">No match data.</div></div>
     <div id="panel-squad" class="panel"><div class="no-data">No match data.</div></div>
+    <div id="panel-analysis" class="panel"><div class="no-data">No match data.</div></div>
     <div id="panel-raw-narrative" class="panel"><div class="raw-box" id="raw-narrative-box"></div></div>
     <div id="panel-raw-telemetry" class="panel"><div class="raw-box" id="raw-telemetry-box"></div></div>
   </div>
@@ -253,6 +258,7 @@ button.primary:hover{background:#6fb3d933}
 </div>
 <script src="contracts.js"></script>
 <script src="parser.js"></script>
+<script src="analytics.js"></script>
 <script src="presentation.js"></script>
 <script src="viewer.js"></script>
 </body>

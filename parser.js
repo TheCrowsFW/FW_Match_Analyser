@@ -198,10 +198,14 @@ function buildStreamPhases(tokens) {
         phase.values.assistance = tok.value; break;
       case 'V_RECEPTION':  phase.values.reception = tok.value; break;
       case 'V_TACKLING':   phase.values.tackle     = tok.value; break;
-      case 'V_SHOT':       phase.values.shot        = tok.value; break;
+      // A second shot can follow a woodwork rebound without any E_* terminal token
+      // between attempts. The repeated value is the only reliable phase boundary.
+      case 'V_SHOT':
+        if ('shot' in phase.values) flush();
+        phase.values.shot = tok.value; break;
       case 'V_REFLEX':     phase.values.gkSave      = tok.value; break;
       case 'E_CORNER': case 'E_FREE_KICK': case 'E_GOAL':
-      case 'E_BLOCK': case 'E_INTERCEPTION': case 'E_FUMBLE':
+      case 'E_BLOCK': case 'E_INTERCEPTION': case 'E_FUMBLE': case 'E_OFFSIDE':
         // Only flush if this phase actually has values — two terminal events can fire
         // back-to-back with nothing in between (e.g. a fumbled save immediately followed
         // by the resulting corner), and flushing on both creates a phantom empty phase
@@ -211,6 +215,9 @@ function buildStreamPhases(tokens) {
         if (Object.keys(phase.values).length) flush();
         break;
       case 'E_CARD': case 'E_PENALTY_KICK': case 'E_INJURY': phase.events.push(tok.kind); break;
+      // A successful trap is immediately followed by terminal E_OFFSIDE. A failed trap
+      // is contextual and the attack continues within the same phase.
+      case 'E_TRAP_SUCCESS': case 'E_TRAP_FAILURE': phase.events.push(tok.kind); break;
       default:
         // C_* tokens are tactical/coaching metadata (subs, player orders, moves) that
         // can trail after a phase-ending event — not gameplay, so they must not be
@@ -240,9 +247,30 @@ function buildStreamPhases(tokens) {
 function parseNarrative(narrativeText) {
   const ls = boundedLines(narrativeText, 'Narrative', PARSER_LIMITS.narrativeChars)
     .map(line => line.trim()).filter(Boolean);
-  const opps = [], tactics = [], scoreByMin = Object.create(null);
+  const opps = [], tactics = [], scoreByMin = Object.create(null), scoreEvents = [];
+  const unknownNarrativeLines = [];
   let score = { home: 0, away: 0 }, minute = null, teamContext = null;
   let phaseCount = 0;
+
+  // Shared monotonic counter across BOTH opportunities and tactical events, assigned in
+  // true top-to-bottom narrative order (this single loop reads the report exactly as
+  // laid out) — this is what lets tacticalStateAt() later tell whether a tactical event
+  // fell before or after a same-minute opportunity, the same way annotateScores consumes
+  // score brackets in true narrative order. (Adopted from upstream 0.3.0.)
+  let seq = 0;
+  const nextSeq = () => seq++;
+  // Every tactical event goes through this so the normalized envelope is applied
+  // uniformly instead of hand-rolled per push site. `scope` convention: 'player' when
+  // the payload is fundamentally about one (or two) named players (a sub, a position
+  // move, tiredness, an injury) even though a sub/position change also has team-wide
+  // phase-triggering consequences (see buildTacticalPhases); 'team' for a team-wide
+  // order (mentality, style, a special order like isolate); 'match' for whole-match
+    // markers (half time / extra-time breaks) that belong to neither side.
+  const mkEvent = (type, scope, fields, rawText) => {
+    const s = nextSeq();
+    return { id: `${type}-${minute ?? 'x'}-${s}`, sequence: s, minute, type, scope,
+             source: 'narrative', certainty: 'observed', rawText, ...fields };
+  };
 
   // Quick scan for team names
   const teamNames = new Set();
@@ -281,7 +309,9 @@ function parseNarrative(narrativeText) {
     }
     currentPhase = { phaseType: type, passer: null, target: null, defender: null, gkPlayer: null,
       passType: 'normal', passHeight: null, outcome: null, fouler: null, shotTaker: null,
-      blockRecovery: null, yellowCard: null, shotType: null, shotAngle: null,
+      blockRecovery: null, blockRecoveryRole: null, looseBallResolution: null,
+      yellowCard: null, shotType: null, shotAngle: null, missType: null,
+      gkContextLines: [], passRequest: null, passerUnderPressure: null, passContextLines: [],
       oneOnOne: false, isLongShot: false, isCA: inCA };
   };
 
@@ -300,15 +330,26 @@ function parseNarrative(narrativeText) {
         home: boundedInteger(m[1], 'Home score', 100),
         away: boundedInteger(m[2], 'Away score', 100),
       };
-      if (minute !== null) scoreByMin[minute] = { ...score }; continue;
+      if (minute !== null) scoreByMin[minute] = { ...score };
+      scoreEvents.push({ ...score }); // in true narrative order, for annotateScores
+      continue;
     }
-    if (/Half Time/.test(line))                    { tactics.push({ minute, type: 'HALF_TIME' }); continue; }
+    if (/Half Time/.test(line))                    { tactics.push(mkEvent('HALF_TIME', 'match', {}, line)); continue; }
     if (/referee blew the final whistle/.test(line)) continue;
 
+    if (/^The referee whistled and marked the end of regular play\./.test(line)) {
+      tactics.push(mkEvent('EXTRA_TIME_BREAK', 'match', { period: 'start' }, line));
+      continue;
+    }
+    if (/^End of first extra time, players will change sides/.test(line)) {
+      tactics.push(mkEvent('EXTRA_TIME_BREAK', 'match', { period: 'halfway' }, line));
+      continue;
+    }
+
     if ((m = line.match(/^(.+?) - (.+?) \[([A-Z]+)\] looks (very tired|tired)\.$/)))
-      { tactics.push({ minute, type: 'TIREDNESS', team: boundedEntity(m[1], 'Team name'),
+      { tactics.push(mkEvent('TIREDNESS', 'player', { team: boundedEntity(m[1], 'Team name'),
           player: player(m[2], m[3]),
-          level: m[4] === 'very tired' ? 'VERY_TIRED' : 'TIRED' }); continue; }
+          level: m[4] === 'very tired' ? 'VERY_TIRED' : 'TIRED' }, line)); continue; }
 
     // Injury — appears inline within a phase, not as a standalone admin line, so it
     // has no team prefix. FinalWhistle only has two real injury tiers, Light and Severe
@@ -318,36 +359,56 @@ function parseNarrative(narrativeText) {
     if ((m = line.match(/^(.+?) \[([A-Z]+)\] has suffered an? (\w+ )?injury\.$/))) {
       const qualifier = m[3]?.trim().toLowerCase();
       const severity = qualifier === 'light' ? 'LIGHT' : qualifier === 'severe' ? 'SEVERE' : 'UNKNOWN';
-      tactics.push({ minute, type: 'INJURY', player: player(m[1], m[2]), severity });
+      tactics.push(mkEvent('INJURY', 'player', { player: player(m[1], m[2]), severity }, line));
       continue;
     }
 
     if (line.includes('Issued order-')) {
       const team = boundedEntity(line.split(' - ')[0], 'Team name');
       if      ((m = line.match(/Issued order- (.+?) \[([A-Z]+)\] was substituted with (.+)$/)))
-        tactics.push({ minute, type: 'SUBSTITUTION', team,
-          playerOut: player(m[1], m[2]), playerIn: parsePlayerToken(m[3].trim()) });
+        tactics.push(mkEvent('SUBSTITUTION', 'player', { team,
+          playerOut: player(m[1], m[2]), playerIn: parsePlayerToken(m[3].trim()) }, line));
       else if ((m = line.match(/Issued order- (.+?) \[([A-Z]+)\] was moved to ([A-Z]+)$/)))
-        tactics.push({ minute, type: 'POSITION_CHANGE', team,
-          player: player(m[1], m[2]), toPosition: boundedEntity(m[3], 'Player position') });
+        tactics.push(mkEvent('POSITION_CHANGE', 'player', { team,
+          player: player(m[1], m[2]), toPosition: boundedEntity(m[3], 'Player position') }, line));
       else if ((m = line.match(/Issued order- Change mentality to ([A-Z_]+)$/)))
-        tactics.push({ minute, type: 'MENTALITY_CHANGE', team, mentality: boundedEntity(m[1], 'Mentality') });
+        tactics.push(mkEvent('MENTALITY_CHANGE', 'team', { team, mentality: boundedEntity(m[1], 'Mentality') }, line));
       else if ((m = line.match(/Issued order- Change (?:middle )?order to ([A-Z_]+)$/)))
-        tactics.push({ minute, type: 'STYLE_CHANGE', team, style: boundedEntity(m[1], 'Style') });
+        // `type` stays STYLE_CHANGE for backwards compatibility (viewer.js keys off this
+        // exact string in several places) — semanticType/interpretation carry the actual
+        // epistemic status honestly without a breaking rename: the source line is
+        // ambiguous between the manual's team-wide Style of Play and a per-zone Player
+        // Order, so tacticalStateAt applies it to teamState.middleOrder, never .style.
+        tactics.push(mkEvent('STYLE_CHANGE', 'team', { team, style: boundedEntity(m[1], 'Style'),
+          semanticType: 'MIDDLE_ORDER_CHANGE', interpretation: 'ambiguous' }, line));
+      else if ((m = line.match(/Issued order- Change preferred side to ([A-Z_]+)$/)))
+        tactics.push(mkEvent('PREFERRED_SIDE_CHANGE', 'team', {
+          team, preferredSide: boundedEntity(m[1], 'Preferred side'),
+        }, line));
       continue;
     }
 
     if ((m = line.match(/^Isolate Player - (.+?) \[([A-Z]+)\]$/)))
-      { tactics.push({ minute, type: 'ISOLATE', issuingTeam: teamContext,
-          target: player(m[1], m[2]) }); teamContext = null; continue; }
+      { tactics.push(mkEvent('ISOLATE', 'team', { issuingTeam: teamContext,
+          target: player(m[1], m[2]) }, line)); teamContext = null; continue; }
 
     if (teamNames.has(line)) { teamContext = line; continue; }
 
     // ── Opportunity ───────────────────────────────────────────────────────────
     if ((m = line.match(/^Opportunity for (.+?)\.$/))) {
+      // The loop's unconditional rawLines push above already appended THIS header line
+      // to the possession that is closing — but it belongs to the one starting here.
+      // Remove it before the flush so a possession's narrative panel never ends with
+      // the next possession's "Opportunity for …" line. (Found in a live 0.6.0 export.)
+      if (currentOpp) currentRawLines.pop();
       flushOpp();
+      // sequence assigned at the "Opportunity for X." line itself (not when the
+      // opportunity is later flushed) — that's its actual position in narrative order,
+      // which is what tacticalStateAt/buildTacticalPhases need to compare against a
+      // same-minute tactical event's own sequence number.
       currentOpp = {
         minute,
+        sequence: nextSeq(),
         team: boundedEntity(m[1], 'Team name'),
         phases: [],
         scoreAtStart: { ...score },
@@ -361,7 +422,19 @@ function parseNarrative(narrativeText) {
     if (line === 'Penalty Box') { startPhase('PB');   continue; }
     if (line === 'Corner')      { startPhase('SP');   continue; }
     if (line === 'Free Kick')   { startPhase('FK');   continue; }
-    if (line === 'Goal Attempt') continue;
+    if (line === 'Goal Attempt' || line === 'Long Shot Goal Attempt') {
+      // The first marker belongs to the current pass/duel phase. A later marker after a
+      // shot starts a standalone live-ball shot phase so rebounds cannot overwrite the
+      // first shooter, keeper, or outcome.
+      if (currentPhase?.shotTaker) {
+        if (currentPhase.outcome === 'FUMBLED' && currentPhase.blockRecovery) {
+          currentPhase.blockRecoveryRole = 'attacker';
+        }
+        startPhase('SHOT');
+      }
+      if (currentPhase && line === 'Long Shot Goal Attempt') currentPhase.isLongShot = true;
+      continue;
+    }
 
     if (!currentPhase) continue;
 
@@ -381,6 +454,15 @@ function parseNarrative(narrativeText) {
       continue;
     }
 
+    // Observed request modifier immediately preceding the ordinary pass line. It is
+    // descriptive context, not a separate phase or evidence of a team tactic.
+    if ((m = line.match(/^(.+?) \[([A-Z]+)\] was requested to send (favored|unfavored) (low|high) pass\.$/))) {
+      currentPhase.passRequest = {
+        player: player(m[1], m[2]), preference: m[3], height: m[4],
+      };
+      continue;
+    }
+
     // Pass line — "attempted" for open-play MID/PB passes, "made" for corner/free-kick restarts
     if ((m = line.match(/^(.+?) \[([A-Z]+)\] (?:attempted|made) (low|high) \w+(?: (\w+))? pass to (.+?) \[([A-Z]+)\]$/))) {
       currentPhase.passer     = player(m[1], m[2]);
@@ -392,6 +474,12 @@ function parseNarrative(narrativeText) {
     // Assistance line (defender positioning)
     if ((m = line.match(/^(.+?) \[([A-Z]+)\] got \w+ assistance, and was .+\.$/))) {
       currentPhase.defender = player(m[1], m[2]); continue;
+    }
+
+    if (/^Offside trap was attempted by the defense team\.$/.test(line)) continue;
+    if (/^Assistant referee signaled the offside flag\.$/.test(line)) {
+      if (!TERMINAL_OUTCOMES.has(currentPhase.outcome)) currentPhase.outcome = 'OFFSIDE';
+      continue;
     }
 
     // Reception + tackle (already captured above)
@@ -420,7 +508,11 @@ function parseNarrative(narrativeText) {
     if (/cleared the ball to safety/.test(line)) {
       if ((m = line.match(/^(.+?) \[([A-Z]+)\] cleared/)))
         if (!currentPhase.defender) currentPhase.defender = player(m[1], m[2]);
-      if (!TERMINAL_OUTCOMES.has(currentPhase.outcome)) currentPhase.outcome = 'CLEARED';
+      if (currentPhase.outcome === 'FUMBLED' && currentPhase.blockRecovery) {
+        currentPhase.looseBallResolution = 'CLEARED';
+      } else if (!TERMINAL_OUTCOMES.has(currentPhase.outcome)) {
+        currentPhase.outcome = 'CLEARED';
+      }
       continue;
     }
 
@@ -470,11 +562,16 @@ function parseNarrative(narrativeText) {
     // 1v1
     if (/one on one with the keeper/.test(line)) { currentPhase.oneOnOne = true; continue; }
 
-    // Weak angle
-    if (/has a weak angle/.test(line)) { currentPhase.shotAngle = 'weak'; continue; }
+    if ((m = line.match(/has a (weak|poor|good) angle\.$/))) {
+      currentPhase.shotAngle = m[1];
+      continue;
+    }
 
-    // Long shot marker
-    if (/Long Shot Goal Attempt/.test(line)) { currentPhase.isLongShot = true; continue; }
+    if ((m = line.match(/^(.+?) \[([A-Z]+)\] was pressured to make a rushed play\.$/))) {
+      currentPhase.passerUnderPressure = player(m[1], m[2]);
+      currentPhase.passContextLines.push(line);
+      continue;
+    }
 
     // Shot line — also captures GK name for FK shots. Always records who actually took
     // the shot (shotTaker), separately from passer: for a normal PB/SP/FK-delivery
@@ -492,6 +589,19 @@ function parseNarrative(narrativeText) {
     // (isPenalty comes from the stream's E_PENALTY_KICK event), but explicitly
     // acknowledging it documents that it's expected, not an unrecognized line.
     if (line === 'Penalty') continue;
+
+    // Beaten-GK line on a goal ("X [GK] was fooled.") — explicitly acknowledged so it
+    // isn't flagged as unknown narrative drift now that unrecognized in-phase lines are
+    // collected. GK identity is deliberately NOT captured from it: upstream 0.3.0
+    // ignores it the same way, and no real-report evidence yet shows this wording naming
+    // anyone but the keeper a save-effort line would name anyway.
+    if (/^(.+?) \[([A-Z]+)\] was fooled\.$/.test(line)) continue;
+
+    if ((m = line.match(/^(.+?) \[(GK)\] is under a lot of pressure right now\.$/))) {
+      if (!currentPhase.gkPlayer) currentPhase.gkPlayer = player(m[1], m[2]);
+      currentPhase.gkContextLines.push(line);
+      continue;
+    }
 
     // GK save line
     if ((m = line.match(/^(.+?) \[([A-Z]+)\] was .+?, and made \w+ effort to prevent goal\.$/))) {
@@ -511,14 +621,26 @@ function parseNarrative(narrativeText) {
     // text can't quietly relabel the shot itself as merely cleared. (Upstream 0.2.6.)
     if (/bounced the ball back|could not handle the ball/.test(line)) { currentPhase.outcome = 'FUMBLED'; continue; }
 
-    // Post
-    if (/bounced off the post/.test(line)) { currentPhase.outcome = 'POST'; continue; }
+    // Post and crossbar share the existing POST category.
+    if (/bounced off the (?:post|bar)/i.test(line)) { currentPhase.outcome = 'POST'; continue; }
 
-    // Missed wide
-    if (/Missed the goal wide/.test(line)) { currentPhase.outcome = 'MISSED'; continue; }
+    if ((m = line.match(/^Missed the goal (wide|narrow)[!.]$/))) {
+      currentPhase.outcome = 'MISSED';
+      currentPhase.missType = m[1];
+      continue;
+    }
 
     // GOAL
     if (line === 'GOAL!') { currentPhase.outcome = 'GOAL'; continue; }
+
+    // Reached without matching any phase-content pattern above — capture it as unknown
+    // rather than silently dropping it, so a FinalWhistle wording change becomes visible
+    // instead of quietly losing information. Deliberately scoped to phase content only
+    // (currentPhase is truthy here, past the `if (!currentPhase) continue;` guard above)
+    // rather than every line outside a phase — most of those are genuinely decorative
+    // headers/separators, and flagging them too would flood diagnostics with noise
+    // instead of surfacing real drift. (Adopted from upstream 0.3.0.)
+    unknownNarrativeLines.push({ minute, line });
   }
 
   flushOpp();
@@ -531,13 +653,17 @@ function parseNarrative(narrativeText) {
   for (const ev of tactics) if (ev.team) ev.teamSide = ev.team === homeTeam ? 'home' : ev.team === awayTeam ? 'away' : null;
 
   return { opportunities: opps, tacticalEvents: tactics, scoreByMinute: scoreByMin,
-           teamNames, homeTeam, awayTeam, finalScore: score };
+           scoreEvents, teamNames, homeTeam, awayTeam, finalScore: score,
+           unknownNarrativeLines };
 }
 
 // Outcomes that represent how a passage of play actually ended — once one of these is
 // set, later "cleared the ball to safety" / "took control" aftermath lines describing
 // what happened to the loose ball afterward must not downgrade/overwrite it.
-const TERMINAL_OUTCOMES = new Set(['GOAL','SAVED','FUMBLED','POST','MISSED','BLOCKED','SHOT_BLOCKED','FOUL','CORNER','GK_INTERCEPT']);
+const TERMINAL_OUTCOMES = new Set([
+  'GOAL','SAVED','FUMBLED','POST','MISSED','BLOCKED','SHOT_BLOCKED','FOUL',
+  'CORNER','GK_INTERCEPT','OFFSIDE',
+]);
 
 function player(name, position) {
   return {
@@ -571,7 +697,8 @@ function parsePlayerToken(str) {
 // FUMBLED (a save the GK didn't control — see the narrative parser above) belongs here
 // alongside SAVED: the attacker did get a shot away and the preceding duel should read
 // as won either way. What happens to the loose ball afterward is a separate concern,
-// captured via blockRecovery, not something that changes what the shot itself was.
+// exposed through looseBallRecovery (with blockRecovery retained as a compatibility
+// alias), not something that changes what the shot itself was.
 const SHOT_TERMINALS = ['GOAL','SAVED','FUMBLED','POST','MISSED','SHOT_BLOCKED'];
 
 // PB, SP (corner), and FK-with-delivery phases all resolve the same way: a pass into
@@ -584,6 +711,9 @@ function passDuelShotSteps(mk, phase, sv, isPenalty, passStepType, duelStepType)
     to:         phase.target,
     passType:   phase.passType,
     passHeight: phase.passHeight,
+    passRequest: phase.passRequest || null,
+    passerUnderPressure: phase.passerUnderPressure || null,
+    passContextLines: phase.passContextLines || [],
     values:     { pass: qv(sv.pass ?? null) },
     outcome:    null,
   }));
@@ -616,6 +746,11 @@ function passDuelShotSteps(mk, phase, sv, isPenalty, passStepType, duelStepType)
       isPenalty,
       values:     { shot: qv(sv.shot ?? null), gkSave: qv(sv.gkSave ?? null) },
       outcome:    phase.outcome,
+      missType:   phase.missType,
+      gkContextLines: phase.gkContextLines || [],
+      blockRecovery: phase.blockRecovery,
+      looseBallRecovery: phase.blockRecovery,
+      looseBallResolution: phase.looseBallResolution,
     }));
   }
   return steps;
@@ -630,7 +765,8 @@ function phaseToSteps(phase, streamValues, streamEvents) {
     stepType, isCA: phase.isCA || false,
     attackingTeam: phase.attackingTeam, attackingSide: phase.attackingSide,
     defendingTeam: phase.defendingTeam, defendingSide: phase.defendingSide,
-    yellowCard: null, fouler: null, blockRecovery: null,
+    yellowCard: null, fouler: null, blockRecovery: null, looseBallRecovery: null,
+    looseBallResolution: null,
     ...extra,
   });
 
@@ -643,6 +779,9 @@ function phaseToSteps(phase, streamValues, streamEvents) {
         to:          phase.target,
         passType:    phase.passType,
         passHeight:  phase.passHeight,
+        passRequest: phase.passRequest || null,
+        passerUnderPressure: phase.passerUnderPressure || null,
+        passContextLines: phase.passContextLines || [],
         values:      { pass: qv(sv.pass ?? null) },
         outcome:     null,
       }));
@@ -676,6 +815,11 @@ function phaseToSteps(phase, streamValues, streamEvents) {
           isPenalty,
           values:     { shot: qv(sv.shot ?? null), gkSave: qv(sv.gkSave ?? null) },
           outcome:    phase.outcome,
+          missType:   phase.missType,
+          gkContextLines: phase.gkContextLines || [],
+          blockRecovery: phase.blockRecovery,
+          looseBallRecovery: phase.blockRecovery,
+          looseBallResolution: phase.looseBallResolution,
         }));
       }
       break;
@@ -718,10 +862,37 @@ function phaseToSteps(phase, streamValues, streamEvents) {
           shotType:   phase.shotType,
           values:     { shot: qv(sv.shot ?? null), gkSave: qv(sv.gkSave ?? null) },
           outcome:    phase.outcome,
+          missType:   phase.missType,
+          gkContextLines: phase.gkContextLines || [],
+          blockRecovery: phase.blockRecovery,
+          looseBallRecovery: phase.blockRecovery,
+          looseBallResolution: phase.looseBallResolution,
         }));
       } else {
         steps.push(...passDuelShotSteps(mk, phase, sv, isPenalty, 'FK_PASS', 'FK_DUEL'));
       }
+      break;
+    }
+
+    case 'SHOT': {
+      // A live-ball attempt after a rebound has no pass/duel of its own, but remains the
+      // same atomic SHOT model used by every analytics and rendering consumer.
+      steps.push(mk('SHOT', {
+        shooter:    phase.shotTaker || phase.passer,
+        gk:         phase.gkPlayer,
+        shotType:   phase.shotType,
+        shotAngle:  phase.shotAngle,
+        oneOnOne:   phase.oneOnOne,
+        isLongShot: phase.isLongShot,
+        isPenalty,
+        values:     { shot: qv(sv.shot ?? null), gkSave: qv(sv.gkSave ?? null) },
+        outcome:    phase.outcome,
+        missType:   phase.missType,
+        gkContextLines: phase.gkContextLines || [],
+        blockRecovery: phase.blockRecovery,
+        looseBallRecovery: phase.blockRecovery,
+        looseBallResolution: phase.looseBallResolution,
+      }));
       break;
     }
 
@@ -745,7 +916,13 @@ function assignSides(phases, attackTeam, attackSide, defendTeam, defendSide) {
     const ds = p.isCA ? attackSide : defendSide;
     const stamp = (pl, team, side) => pl && (pl.team = team, pl.side = side);
     stamp(p.passer,  at, as); stamp(p.target,  at, as); stamp(p.shotTaker, at, as);
-    stamp(p.defender, dt, ds); stamp(p.blockRecovery, dt, ds);
+    stamp(p.passRequest?.player, at, as); stamp(p.passerUnderPressure, at, as);
+    stamp(p.defender, dt, ds);
+    stamp(
+      p.blockRecovery,
+      p.blockRecoveryRole === 'attacker' ? at : dt,
+      p.blockRecoveryRole === 'attacker' ? as : ds,
+    );
     if (p.gkPlayer) { p.gkPlayer.team = dt; p.gkPlayer.side = ds; }
     // Carried onto every step built from this phase (see phaseToSteps's mk()) so the
     // viewer can attribute a pass/duel/shot to whichever team actually performed it —
@@ -756,16 +933,15 @@ function assignSides(phases, attackTeam, attackSide, defendTeam, defendSide) {
   }
 }
 
-function buildOpportunitySteps(narPhases, streamPhases, startType, warnings) {
+function buildOpportunitySteps(narPhases, streamPhases, startType) {
   // Flatten stream phases including any CA sub-block phases
-  // Stream phases map 1:1 with narrative phases in sequence order — if the
-  // counts diverge, every value past the divergence point silently attaches
-  // to the wrong narrative phase, so surface it instead of guessing.
+  // Stream phases map 1:1 with narrative phases in sequence order — if the counts
+  // diverge, every value past the divergence point silently attaches to the wrong
+  // narrative phase. The mismatch itself is tracked structurally by parseMatch() (which
+  // already has both counts on hand building validation.phaseMismatches, with the
+  // minute and team attached) and surfaced as a warning from there, rather than this
+  // function pushing a duplicate, less-specific string into a passed-in array.
   const steps = [];
-  if (streamPhases.length && narPhases.length !== streamPhases.length) {
-    warnings?.push(`PHASE_COUNT_MISMATCH: ${narPhases.length} narrative phase(s) vs ` +
-      `${streamPhases.length} stream phase(s) — values may be misattributed.`);
-  }
 
   for (let i = 0; i < narPhases.length; i++) {
     const sp = streamPhases[i] || { values: {}, events: [] };
@@ -779,6 +955,7 @@ function buildOpportunitySteps(narPhases, streamPhases, startType, warnings) {
                  : ev === 'E_INTERCEPTION' ? 'GK_INTERCEPT'
                  : ev === 'E_CORNER' ? 'CORNER'
                  : ev === 'E_FREE_KICK' ? 'FREE_KICK'
+                 : ev === 'E_OFFSIDE' ? 'OFFSIDE'
                  : ev.replace('E_','');
     }
 
@@ -793,11 +970,52 @@ function buildOpportunitySteps(narPhases, streamPhases, startType, warnings) {
 // SCORE + REGISTRY
 // ─────────────────────────────────────────────────────────────────────────────
 
-function annotateScores(opportunities, scoreByMinute) {
+function summarizeNarrativePhase(phase, index) {
+  return {
+    index,
+    phaseType: phase.phaseType || null,
+    isCA: !!phase.isCA,
+    passer: phase.passer?.name || null,
+    target: phase.target?.name || null,
+    defender: phase.defender?.name || null,
+    shotTaker: phase.shotTaker?.name || null,
+    goalkeeper: phase.gkPlayer?.name || null,
+    outcome: phase.outcome || null,
+    looseBallRecovery: phase.blockRecovery?.name || null,
+    looseBallResolution: phase.looseBallResolution || null,
+  };
+}
+
+function summarizeStreamPhase(phase, index) {
+  return {
+    index,
+    valueKeys: Object.keys(phase?.values || {}).sort(),
+    events: [...(phase?.events || [])],
+  };
+}
+
+function annotateScores(opportunities, scoreEvents) {
+  // Consume score brackets in true narrative order — indexing by minute meant two goals
+  // in the same minute both showed that minute's FINAL bracket, mislabeling the first
+  // goal's scoreAfter. Each goal raises the combined total by exactly one, so a goal's
+  // bracket is the next event whose total equals the running goal count; a bracket that
+  // doesn't line up leaves the running score unchanged rather than guessing.
+  // (Sequencing concept adopted from upstream 0.3.0.)
   let running = { home: 0, away: 0 };
+  let goals = 0;
+  let cursor = 0;
+  const events = Array.isArray(scoreEvents) ? scoreEvents : [];
   for (const opp of opportunities) {
     opp.scoreBefore = { ...running };
-    if (opp.hasGoal && scoreByMinute[opp.minute]) running = { ...scoreByMinute[opp.minute] };
+    const goalSteps = opp.steps.reduce((n, s) => n + (s.outcome === 'GOAL' ? 1 : 0), 0);
+    if (goalSteps) {
+      goals += goalSteps;
+      while (cursor < events.length && events[cursor].home + events[cursor].away < goals) cursor += 1;
+      if (cursor < events.length && events[cursor].home + events[cursor].away === goals) {
+        running = { ...events[cursor] };
+        cursor += 1;
+      }
+    }
     opp.scoreAfter = { ...running };
   }
 }
@@ -817,7 +1035,8 @@ function buildPlayerRegistry(opportunities, tacticalEvents) {
   };
   const players = (step) => {
     [step.from, step.to, step.attacker, step.defender, step.dribbler,
-     step.shooter, step.gk, step.fouler, step.yellowCard, step.blockRecovery]
+     step.shooter, step.gk, step.fouler, step.yellowCard,
+     step.blockRecovery, step.looseBallRecovery]
       .forEach(upsert);
   };
   for (const opp of opportunities) for (const s of opp.steps) players(s);
@@ -826,6 +1045,12 @@ function buildPlayerRegistry(opportunities, tacticalEvents) {
     if (ev.type === 'SUBSTITUTION')    { upsert({...ev.playerOut,...t}); upsert({...ev.playerIn,...t}); }
     if (ev.type === 'POSITION_CHANGE') upsert({...ev.player,...t});
     if (ev.type === 'TIREDNESS')       upsert({...ev.player,...t});
+    // INJURY's narrative line has no team prefix at all (see parseNarrative), so `t` is
+    // always null here — this still registers the player's name/position so a player
+    // whose only mention in the whole match is an injury report isn't dropped entirely.
+    // Their team/side, if resolvable at all, comes from wherever else they're observed
+    // (a step, another tactical event) — see parseMatch's post-registry teamSide pass.
+    if (ev.type === 'INJURY')          upsert({...ev.player,...t});
   }
   const result = Object.create(null);
   for (const [name, d] of reg) {
@@ -840,15 +1065,263 @@ function buildPlayerRegistry(opportunities, tacticalEvents) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// TACTICAL STATE  (adopted from upstream 0.3.0, rebuilt on the hardened base)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Initial tactical state. The match page's pre-match summary can now seed the five main
+// team settings. Narrative events still report later changes only. Missing scrape fields
+// remain null; never infer any setting from opportunity patterns.
+//
+// `formation` is deliberately NOT a field here — see deriveFormation below, computed
+// separately from `players` at query time so a DERIVED value never sits inside the same
+// object as fields that are purely OBSERVED-via-events.
+// `style` vs `middleOrder`: STYLE_CHANGE's source line ("Issued order- Change (middle )?
+// order to X") is ambiguous between the manual's team-wide Style of Play and a per-zone
+// Player Order — nothing establishes which one it actually is. A pre-match summary's
+// explicitly labeled Style of Play may seed `style`, while the ambiguous in-match value
+// continues to update only `middleOrder`.
+function initialTeamState(seed) {
+  return {
+    mentality: seed?.mentality ?? null,
+    style: seed?.style ?? null,
+    middleOrder: null,
+    marking: seed?.marking ?? null,
+    defenceFocus: seed?.defenceFocus ?? null,
+    preferredSide: seed?.preferredSide ?? null,
+    offside: null, playerOrders: null, aggression: null, arrows: null,
+    // isolate: zone-sensitive per the manual ("Isolate player (Penalty Box & Midfield)"),
+    // but the narrative line ("Isolate Player - X [POS]") never names a zone — only the
+    // target player — so `zone` stays null rather than guessed. An array (not a single
+    // slot) to hold the shape the manual implies even though only one player can be
+    // isolated at a time — a new ISOLATE order replaces the single entry.
+    specialOrders: { isolate: [] },
+  };
+}
+
+// Player state kept structurally separate from team state (not flattened together).
+// A player only enters this map once they're first observed — there is no initial-lineup
+// scrape source to seed a full 11-a-side roster from — so `onPitch` only ever reflects
+// "we have evidence this player is out there", never a real starting-XI-vs-bench fact
+// for someone never mentioned at all.
+function initialPlayerState(name, position) {
+  return { name, position: position || null, onPitch: true, order: null, aggression: null,
+           arrow: null, tiredness: null, injury: null };
+}
+
+// Structural formation derived from currently-known on-pitch player positions.
+// Deliberately no human-friendly "4-4-2" label: with no initial-lineup source, `players`
+// is built up entirely from narrative mentions observed so far, so having all 11
+// on-pitch players known at any given moment will be rare — a shorthand label would
+// misrepresent a partial squad as the whole picture nearly every time it was shown.
+// `complete` tells a caller whether this is actually the full XI.
+const POSITION_ZONE = {
+  GK: 'GK',
+  CB: 'DEF', LB: 'DEF', RB: 'DEF', LWB: 'DEF', RWB: 'DEF',
+  DM: 'DM',
+  CM: 'MID', LM: 'MID', RM: 'MID',
+  OM: 'OM', LW: 'OM', RW: 'OM',
+  FW: 'FW',
+};
+function deriveFormation(players) {
+  const counts = { GK: 0, DEF: 0, DM: 0, MID: 0, OM: 0, FW: 0 };
+  let playerCount = 0;
+  for (const p of players.values()) {
+    if (!p.onPitch || !p.position) continue;
+    const zone = POSITION_ZONE[p.position];
+    if (!zone) continue;
+    counts[zone]++;
+    playerCount++;
+  }
+  return { counts, playerCount, complete: playerCount === 11 };
+}
+
+// Reconstructs a team's tactical state (team-level settings + every known player's
+// state) at a specific point in the match. Pure — never mutates `match`. Player names
+// are webpage-controlled and may legitimately be JavaScript prototype keys, so the
+// players collection is a Map internally and in the returned shape (same hardening rule
+// as buildPlayerRegistry).
+//
+// Same-minute ordering uses `sequence`, exactly the way annotateScores consumes score
+// brackets in narrative order instead of a minute-keyed lookup: two tactical events (or
+// an event and an opportunity) at the same minute are still strictly ordered by when
+// they actually appeared in the report.
+//
+// `sequence` is optional. Without it, any event sharing the EXACT requested minute is
+// ambiguous — did it happen before or after the moment being asked about? Rather than
+// silently guessing either way, that boundary is marked `uncertain: true` and
+// same-minute events are excluded from the applied state (i.e. this returns the last
+// state that was UNAMBIGUOUSLY established before the requested minute).
+function tacticalStateAt(match, teamSide, minute, sequence) {
+  const allEvents = match?.tacticalEvents || [];
+
+  const isBefore = (ev) => {
+    if (ev.minute == null || minute == null) return false;
+    if (ev.minute < minute) return true;
+    if (ev.minute > minute) return false;
+    if (sequence == null) return false; // same minute, no way to disambiguate — exclude
+    return ev.sequence != null && ev.sequence < sequence;
+  };
+
+  const relevant = allEvents.filter(ev => ev.scope === 'match' || ev.teamSide === teamSide);
+  const uncertain = sequence == null &&
+    relevant.some(ev => ev.minute === minute);
+
+  const applied = relevant.filter(isBefore).sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0));
+
+  const teamState = initialTeamState(match?.meta?.initialTactics?.[teamSide]);
+  const players = new Map();
+  const ensurePlayer = (p) => {
+    if (!p?.name) return null;
+    if (!players.has(p.name)) players.set(p.name, initialPlayerState(p.name, p.position));
+    else if (p.position && !players.get(p.name).position) players.get(p.name).position = p.position;
+    return players.get(p.name);
+  };
+
+  for (const ev of applied) {
+    switch (ev.type) {
+      case 'MENTALITY_CHANGE':
+        teamState.mentality = ev.mentality; break;
+      case 'STYLE_CHANGE':
+        // Deliberately NOT teamState.style — see initialTeamState's comment. Writing an
+        // unresolved-mechanic event into a field literally named `style` would let a
+        // later consumer (analytics.js) compare "Short Passes vs Long Balls" when the
+        // source may actually have said something else entirely (a per-zone player
+        // order). `middleOrder` is the honest, neutral name for this observed value.
+        teamState.middleOrder = ev.style; break;
+      case 'PREFERRED_SIDE_CHANGE':
+        teamState.preferredSide = ev.preferredSide; break;
+      case 'ISOLATE':
+        // Special Order set by the issuing team, targeting an OPPONENT player (per the
+        // manual's Conditional Orders section) — it's the issuing team's own tactical
+        // state that changed ("who we are currently isolating"), not a fact about the
+        // target player themself, so it lives here rather than mutating that player's
+        // own record. A new order replaces the array's single entry (the manual: "you
+        // can choose to isolate only one player") rather than accumulating one per event.
+        teamState.specialOrders = { ...teamState.specialOrders,
+          isolate: [{ player: ev.target || null, zone: null }] };
+        break;
+      case 'SUBSTITUTION': {
+        const out = ensurePlayer(ev.playerOut);
+        if (out) out.onPitch = false;
+        const inP = ensurePlayer(ev.playerIn);
+        if (inP) {
+          inP.onPitch = true;
+          // Only what FinalWhistle actually states about the incoming player (their
+          // identity/position) — never inherit the outgoing player's order/aggression/
+          // arrow. Nothing here copies those fields across players, by construction.
+          if (ev.playerIn?.position) inP.position = ev.playerIn.position;
+        }
+        break;
+      }
+      case 'POSITION_CHANGE': {
+        const p = ensurePlayer(ev.player);
+        if (p) p.position = ev.toPosition;
+        break;
+      }
+      case 'TIREDNESS': {
+        const p = ensurePlayer(ev.player);
+        if (p) p.tiredness = ev.level;
+        break;
+      }
+      case 'INJURY': {
+        const p = ensurePlayer(ev.player);
+        if (p) p.injury = ev.severity;
+        break;
+      }
+      case 'HALF_TIME':
+      case 'EXTRA_TIME_BREAK':
+        // Tiredness reports do not carry across a rest break; injuries still persist.
+        // Hidden Constitution recovery cannot be reconstructed, so no new fatigue value
+        // is guessed for the following period.
+        for (const p of players.values()) p.tiredness = null;
+        break;
+    }
+  }
+
+  return {
+    teamState, players, formation: deriveFormation(players),
+    uncertain, asOf: { minute, sequence: sequence ?? null },
+  };
+}
+
+// A new tactical phase begins only on a MATERIAL state change for `teamSide` —
+// mentality, style, a substitution, a position change, or an isolate order (the only
+// change types this file observes at all). An opportunity, a shot, a tiredness report,
+// or a score change never splits a phase on its own — they're still readable as context
+// via tacticalStateAt for any minute inside whichever phase they fall in.
+const PHASE_TRIGGER_TYPES = new Set([
+  'MENTALITY_CHANGE', 'STYLE_CHANGE', 'PREFERRED_SIDE_CHANGE',
+  'SUBSTITUTION', 'POSITION_CHANGE', 'ISOLATE',
+]);
+
+function buildTacticalPhases(match, teamSide) {
+  const triggers = (match?.tacticalEvents || [])
+    .filter(ev => PHASE_TRIGGER_TYPES.has(ev.type) && ev.teamSide === teamSide)
+    .sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0));
+
+  // Multiple material changes issued in the same minute (e.g. a substitution, a position
+  // move and a mentality change all at 62') form ONE phase transition, not one
+  // micro-phase per event — they read as a single tactical adjustment. Sequence order
+  // still fully determines what counts as before/after this boundary for opportunity
+  // association (see phaseIdAt below); grouping by minute only changes how many rows the
+  // phase LIST itself shows.
+  const groups = [];
+  for (const ev of triggers) {
+    const last = groups[groups.length - 1];
+    if (last && last.minute === ev.minute) last.events.push(ev);
+    else groups.push({ minute: ev.minute, events: [ev] });
+  }
+
+  const boundaries = [
+    { minute: 0, sequence: -1, events: [] }, // Phase 1: match start, initial (unknown) state
+    ...groups.map(g => ({ minute: g.minute, sequence: g.events[g.events.length - 1].sequence, events: g.events })),
+  ];
+
+  return boundaries.map((b, i) => {
+    const next = boundaries[i + 1];
+    // sequence+1 so the state includes this boundary's own triggering event(s) — without
+    // it, tacticalStateAt would exclude the very changes that just defined this phase.
+    const state = tacticalStateAt(match, teamSide, b.minute, b.sequence + 1);
+    return {
+      id: `${teamSide}-phase-${i}`,
+      teamSide,
+      startMinute: b.minute, startSequence: b.sequence,
+      endMinute: next ? next.minute : null, endSequence: next ? next.sequence : null,
+      state,
+      // The full triggering event objects, not a stripped-down copy — so a UI consumer
+      // (or a test) can reuse the same per-type rendering it already has for the
+      // tactical event timeline, rather than needing a second, parallel formatting path
+      // just for phase-boundary descriptions.
+      triggeredBy: b.events,
+      certainty: 'derived',
+    };
+  });
+}
+
+// Which tactical phase (by id) covers a given narrative sequence position. Opportunity
+// sequences are always strictly between two distinct trigger sequences (or before the
+// first / after the last) since every opportunity and every tactical event draws from
+// the same shared, never-repeated counter — so the boundary comparison below never has
+// to resolve a tie between an opportunity and the trigger that defines a phase edge.
+function phaseIdAt(phases, sequence) {
+  for (const phase of phases) {
+    if (sequence > phase.startSequence && (phase.endSequence == null || sequence <= phase.endSequence))
+      return phase.id;
+  }
+  return phases.length ? phases[phases.length - 1].id : null;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // MAIN
 // ─────────────────────────────────────────────────────────────────────────────
 
-function parseMatch(streamText, narrativeText) {
+function parseMatch(streamText, narrativeText, teamMeta = null) {
   const warnings     = [];
   const streamTokens = parseStreamTokens(streamText);
   const streamBlocks = groupStreamBlocks(streamTokens);
   const narResult    = parseNarrative(narrativeText);
-  const { opportunities: narOpps, tacticalEvents, scoreByMinute, finalScore } = narResult;
+  const { opportunities: narOpps, tacticalEvents, scoreEvents, finalScore,
+          unknownNarrativeLines } = narResult;
 
   // Build stream lookup by minute
   const streamByMinute = new Map();
@@ -858,9 +1331,20 @@ function parseMatch(streamText, narrativeText) {
   };
   for (const b of streamBlocks) indexBlock(b);
 
-  // Map H/A → team names from first matching opportunity
+  // Map H/A → team names. Trusted page metadata first (upstream 0.3.0 concept): the
+  // scraped report header names home and away explicitly, and stream side 'H' is home
+  // by construction. Accepted only when the names differ and at least one of them
+  // actually appears among the narrative's opportunity teams — a mismatched header
+  // (wrong page, renamed team) falls back to the first-matching-block inference below.
   const teamMap = { H: null, A: null };
   const narrativeTeams = [...new Set(narOpps.map(o => o.team))];
+  const metaHome = boundedEntity(teamMeta?.homeTeam ?? '', 'Team name');
+  const metaAway = boundedEntity(teamMeta?.awayTeam ?? '', 'Team name');
+  if (metaHome && metaAway && metaHome !== metaAway &&
+      (narrativeTeams.includes(metaHome) || narrativeTeams.includes(metaAway))) {
+    teamMap.H = metaHome;
+    teamMap.A = metaAway;
+  }
   for (const narOpp of narOpps) {
     const candidates = streamByMinute.get(narOpp.minute) || [];
     if (candidates.length) {
@@ -884,6 +1368,10 @@ function parseMatch(streamText, narrativeText) {
 
   const blockCursors = new Map();
   const opportunities = [];
+  const consumedBlocks = new Set();
+  const matchedBlocks = [];
+  const unmatchedNarrativeBlocks = [];
+  const phaseMismatches = [];
 
   for (const narOpp of narOpps) {
     const ss  = streamSide(narOpp.teamSide);
@@ -902,6 +1390,13 @@ function parseMatch(streamText, narrativeText) {
     // Surfacing that here beats a confidently-wrong number with no way to tell.
     const streamMatchConfidence = !block ? 'none' : pool.length > 1 ? 'uncertain' : 'exact';
 
+    if (block) {
+      consumedBlocks.add(block);
+      matchedBlocks.push({ minute: narOpp.minute, side: ss, team: narOpp.team, confidence: streamMatchConfidence });
+    } else {
+      unmatchedNarrativeBlocks.push({ minute: narOpp.minute, side: ss, team: narOpp.team });
+    }
+
     const allStreamPhases = block
       ? [...block.phases, ...(block.counterAttack?.phases || [])]
       : [];
@@ -910,7 +1405,16 @@ function parseMatch(streamText, narrativeText) {
     const defSide = narOpp.teamSide === 'home' ? 'away' : 'home';
     assignSides(narOpp.phases, narOpp.team, narOpp.teamSide, defTeam, defSide);
 
-    const steps = buildOpportunitySteps(narOpp.phases, allStreamPhases, block?.startType || 'DEF', warnings);
+    const steps = buildOpportunitySteps(narOpp.phases, allStreamPhases, block?.startType || 'DEF');
+
+    if (allStreamPhases.length && narOpp.phases.length !== allStreamPhases.length) {
+      phaseMismatches.push({
+        minute: narOpp.minute, team: narOpp.team,
+        narrativePhaseCount: narOpp.phases.length, streamPhaseCount: allStreamPhases.length,
+        narrativePhases: narOpp.phases.map(summarizeNarrativePhase),
+        streamPhases: allStreamPhases.map(summarizeStreamPhase),
+      });
+    }
 
     const hasGoal = steps.some(s => s.outcome === 'GOAL');
     const hasShot = steps.some(s => s.stepType === 'SHOT' || s.stepType === 'FK_SHOT');
@@ -927,6 +1431,7 @@ function parseMatch(streamText, narrativeText) {
 
     opportunities.push({
       minute:          narOpp.minute,
+      sequence:        narOpp.sequence,
       team:            narOpp.team,
       teamSide:        narOpp.teamSide,
       startType:       block?.startType || null,
@@ -936,6 +1441,8 @@ function parseMatch(streamText, narrativeText) {
       scoreAfter:      null,
       hasGoal, hasShot, hasCard,
       finalOutcome:    finalStep?.outcome || null,
+      finalMissType:   [...steps].reverse().find(step =>
+        (step.stepType === 'SHOT' || step.stepType === 'FK_SHOT') && step.missType)?.missType || null,
       steps,
       rawLines:            narOpp.rawLines || [],
       streamMatchConfidence,
@@ -944,22 +1451,103 @@ function parseMatch(streamText, narrativeText) {
     });
   }
 
-  annotateScores(opportunities, scoreByMinute);
+  annotateScores(opportunities, scoreEvents);
   const playerRegistry = buildPlayerRegistry(opportunities, tacticalEvents);
 
-  // Surface stream-match confidence through the same warnings the UI already shows,
-  // rather than leaving it as a data field nobody looks at. One aggregate line per
-  // category instead of one per opportunity, so a match with many uncertain pairings
-  // doesn't bury the warnings banner.
+  // INJURY's narrative line has no team prefix at all (see parseNarrative), so it never
+  // gets a teamSide from sideOf above. Now that playerRegistry has aggregated team/side
+  // for every player observed anywhere else in the match (a step, a substitution...), an
+  // injured player's side is usually resolvable from their own name — a deterministic
+  // lookup, not a guess. Stays null (honestly) for a player never observed anywhere
+  // else. ISOLATE carries issuingTeam instead of team, resolved here for the same
+  // reason: every team-scoped tactical event should carry a usable teamSide rather than
+  // leaving it to an ad-hoc fallback wherever the event happens to be consumed.
+  for (const ev of tacticalEvents) {
+    if (ev.teamSide) continue;
+    if (ev.issuingTeam) { ev.teamSide = sideOf(ev.issuingTeam); continue; }
+    if (!ev.player?.name) continue;
+    const reg = Object.hasOwn(playerRegistry, ev.player.name)
+      ? playerRegistry[ev.player.name]
+      : null;
+    if (reg?.side) { ev.teamSide = reg.side; ev.team = reg.team; }
+  }
+
+  // Dynamic tactical phases per side, then associate each opportunity with the phase
+  // (by id) in force for both its own team and the opponent at the moment it happened —
+  // keyed by narrative sequence, not minute, for the same reason annotateScores keys
+  // scores that way.
+  const initialTactics = teamMeta?.initialTactics || null;
+  const phaseSource = { tacticalEvents, meta: { initialTactics } };
+  const tacticalPhases = {
+    home: buildTacticalPhases(phaseSource, 'home'),
+    away: buildTacticalPhases(phaseSource, 'away'),
+  };
+  for (const opp of opportunities) {
+    opp.tacticalContext = {
+      homePhaseId: phaseIdAt(tacticalPhases.home, opp.sequence),
+      awayPhaseId: phaseIdAt(tacticalPhases.away, opp.sequence),
+    };
+  }
+
+  const unusedTelemetryBlocks = streamBlocks
+    .filter(b => !consumedBlocks.has(b))
+    .map(b => ({ minute: b.minute, side: b.attackingSide }));
+
   const noneCount = opportunities.filter(o => o.streamMatchConfidence === 'none').length;
   const uncertainCount = opportunities.filter(o => o.streamMatchConfidence === 'uncertain').length;
+
+  // A tactical event whose team could never be resolved (the player it names was never
+  // observed anywhere else in the match either) means part of the tactical
+  // reconstruction for this match is incomplete — surfaced the same way as every other
+  // match-level diagnostic below rather than a separate warning system. This is a
+  // genuinely different kind of uncertainty than telemetry/narrative pairing
+  // (streamMatchConfidence), so it gets its own field instead of being folded in.
+  const unresolvedTacticalEvents = tacticalEvents
+    .filter(ev => ev.scope !== 'match' && !ev.teamSide)
+    .map(ev => ({ id: ev.id, type: ev.type, minute: ev.minute }));
+
+  // Structured diagnostics for the whole match, not just per-opportunity — a match can
+  // "look" fine opportunity-by-opportunity (every one paired with SOME block) while
+  // still having leftover telemetry blocks nothing claimed, which is just as much a
+  // sign something's misaligned. 'degraded' covers every way that can happen: an
+  // opportunity with no matching block, a leftover unmatched block, an ambiguous
+  // same-(minute,side) pairing, or a phase count that doesn't agree with the block it
+  // WAS paired to. No unknownTelemetryLines field here on purpose: this build's
+  // parseStreamTokens throws ParserInputError on any malformed telemetry line
+  // (fail-loud hardening) instead of collecting unknowns the way upstream 0.3.0 does.
+  const validation = {
+    narrativeOpportunityCount: narOpps.length,
+    telemetryOpportunityCount: streamBlocks.length,
+    matchedBlocks,
+    unmatchedNarrativeBlocks,
+    unusedTelemetryBlocks,
+    phaseMismatches,
+    unknownNarrativeLines,
+    unresolvedTacticalEvents,
+    confidence: (unmatchedNarrativeBlocks.length || unusedTelemetryBlocks.length ||
+                 phaseMismatches.length || uncertainCount) ? 'degraded' : 'exact',
+  };
+
+  // Human-readable warnings, derived from the structured diagnostics above rather than
+  // computed a second time — one aggregate line per category so a match with many
+  // issues doesn't bury the warnings banner in one-line-per-instance noise.
   if (noneCount) warnings.push(`${noneCount} opportunit${noneCount === 1 ? 'y has' : 'ies have'} no matching telemetry — values for ${noneCount === 1 ? 'it' : 'them'} are narrative-only.`);
   if (uncertainCount) warnings.push(`${uncertainCount} opportunit${uncertainCount === 1 ? 'y' : 'ies'} shared a minute+side with another and may be paired with the wrong telemetry block if an earlier one was malformed.`);
+  if (unusedTelemetryBlocks.length)
+    warnings.push(`${unusedTelemetryBlocks.length} telemetry block${unusedTelemetryBlocks.length === 1 ? '' : 's'} never matched a narrative opportunity.`);
+  for (const pm of phaseMismatches)
+    warnings.push(`PHASE_COUNT_MISMATCH: ${pm.narrativePhaseCount} narrative phase(s) vs ${pm.streamPhaseCount} stream phase(s) at minute ${pm.minute} (${pm.team}) — values may be misattributed.`);
+  if (unknownNarrativeLines.length)
+    warnings.push(`${unknownNarrativeLines.length} unrecognized narrative line(s) within an opportunity — FinalWhistle's wording may have changed.`);
+  if (unresolvedTacticalEvents.length)
+    warnings.push(`${unresolvedTacticalEvents.length} tactical event(s) could not be attributed to a side — the named player wasn't observed anywhere else in the match. Partial tactical state.`);
 
-  return { meta: { homeTeam, awayTeam, finalScore }, playerRegistry, opportunities, tacticalEvents, warnings };
+  return { meta: { homeTeam, awayTeam, finalScore, initialTactics }, playerRegistry, opportunities,
+           tacticalEvents, tacticalPhases, warnings, validation };
 }
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { parseMatch, parseStreamTokens, groupStreamBlocks,
-                     parseNarrative, qualityLabel, qv, PARSER_LIMITS, ParserInputError };
+                     parseNarrative, qualityLabel, qv, PARSER_LIMITS, ParserInputError,
+                     tacticalStateAt, buildTacticalPhases, phaseIdAt, deriveFormation };
 }

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "FinalWhistle Match Analyser — Hardened Local",
-  "version": "0.6.0",
-  "version_name": "0.6.0-local",
+  "version": "0.8.0",
+  "version_name": "0.8.0-local",
   "minimum_chrome_version": "102",
   "description": "Locally analyse one user-selected FinalWhistle match report",
   "permissions": [

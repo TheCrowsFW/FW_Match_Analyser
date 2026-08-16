@@ -34,6 +34,7 @@ function result(overrides = {}) {
     narrative: 'Minute 1\n[0-0]\nOpportunity for Home.',
     telemetry: "1' - H - O_MID_START",
     statistics: null,
+    initialTactics: null,
     homeTeam: 'Home',
     awayTeam: 'Away',
     url: MATCH_URL,
@@ -97,6 +98,33 @@ test('scrape result validates and preserves prototype-key statistic labels safel
   assert.equal(Object.prototype.home, undefined);
 });
 
+test('scrape result preserves only bounded, observed kickoff tactics', () => {
+  const initialTactics = {
+    home: {
+      mentality: 'NORMAL', style: 'THROUGH_BALLS', marking: 'ZONE',
+      defenceFocus: 'NORMAL', preferredSide: 'LEFT_RIGHT',
+    },
+    away: { mentality: 'ATTACKING', style: 'SHORT_PASSES' },
+  };
+  const clean = validateScrapeResult(result({ initialTactics }), MATCH_URL);
+  assert.equal(Object.getPrototypeOf(clean.initialTactics.home), null);
+  assert.deepEqual({ ...clean.initialTactics.home }, initialTactics.home);
+  assert.deepEqual({ ...clean.initialTactics.away }, initialTactics.away);
+
+  assert.throws(
+    () => validateScrapeResult(result({ initialTactics: {
+      home: { mentality: 'NORMAL', unexpected: 'HOSTILE' }, away: {},
+    } })),
+    error => error instanceof ContractError && error.code === 'INVALID_SHAPE',
+  );
+  assert.throws(
+    () => validateScrapeResult(result({ initialTactics: {
+      home: { mentality: 'x'.repeat(LIMITS.tacticValueChars + 1) }, away: {},
+    } })),
+    error => error instanceof ContractError && error.code === 'INPUT_LIMIT',
+  );
+});
+
 test('scrape result rejects hostile shape changes and practical size overflows', () => {
   assert.throws(
     () => validateScrapeResult(result({ narrative: 'x'.repeat(LIMITS.narrativeChars + 1) })),
@@ -156,8 +184,8 @@ test('manifest is least-privilege and declares the hardened local display versio
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
   assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'storage']);
   assert.equal(Object.hasOwn(manifest, 'host_permissions'), false);
-  assert.equal(manifest.version, '0.6.0');
-  assert.equal(manifest.version_name, '0.6.0-local');
+  assert.equal(manifest.version, '0.8.0');
+  assert.equal(manifest.version_name, '0.8.0-local');
   assert.match(manifest.content_security_policy.extension_pages, /script-src 'self'/);
   assert.match(manifest.content_security_policy.extension_pages, /object-src 'none'/);
   assert.match(manifest.content_security_policy.extension_pages, /img-src 'self' blob:/);

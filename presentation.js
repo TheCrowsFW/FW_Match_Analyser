@@ -127,18 +127,21 @@
    * greater than it (30' → the 30–45' window, 45' → 45–70'); minute 90 and any
    * out-of-range value clamp into the last window so nothing silently falls out
    * of every total. The parser has no stoppage-time token — minutes are plain
-   * 0–90 integers.
+   * normal and extra-time integers. The two extra-time windows are explicit so 95' and
+   * 110' are never silently folded into the regulation 70–90' bucket.
    */
   const PHASE_WINDOWS = Object.freeze([
     Object.freeze({ label: '0–30′', hi: 30 }),
     Object.freeze({ label: '30–45′', hi: 45 }),
     Object.freeze({ label: '45–70′', hi: 70 }),
     Object.freeze({ label: '70–90′', hi: 90 }),
+    Object.freeze({ label: '90–105′', hi: 105 }),
+    Object.freeze({ label: '105–120′', hi: 120 }),
   ]);
 
   function clampMinute(minute) {
     const value = typeof minute === 'number' && Number.isFinite(minute) ? minute : 0;
-    return Math.max(0, Math.min(90, value));
+    return Math.max(0, Math.min(120, value));
   }
 
   function phaseWindowIndex(minute) {
@@ -146,7 +149,7 @@
     for (let index = 0; index < PHASE_WINDOWS.length; index += 1) {
       if (m < PHASE_WINDOWS[index].hi) return index;
     }
-    return PHASE_WINDOWS.length - 1; // minute === 90 belongs to the last window
+    return PHASE_WINDOWS.length - 1; // minute === 120 belongs to the last window
   }
 
   /**
@@ -184,8 +187,8 @@
   const SET_PIECE_STEP_TYPES = Object.freeze(['SP_PASS', 'SP_DUEL', 'FK_PASS', 'FK_DUEL', 'FK_SHOT']);
 
   /**
-   * Pure marker layout data for the 0–90 match timeline (adopted from upstream
-   * 0.2.6). Returns one entry per visible opportunity with its original,
+   * Pure marker layout data for the match timeline (adopted from upstream 0.2.6 and
+   * extended for observed extra time). Returns one entry per visible opportunity with its original,
    * unfiltered index — the viewer maps `fraction` (0..1 along the axis) into
    * pixels and draws. Markers keep original indexes so timeline selection and
    * the opportunity list always agree.
@@ -193,6 +196,7 @@
   function buildTimelineMarkers(opportunities, teamFilter = 'both') {
     const markers = [];
     const list = Array.isArray(opportunities) ? opportunities : [];
+    const scaleMax = timelineScaleMax(list);
     list.forEach((opp, idx) => {
       if (!opp || typeof opp !== 'object' || Array.isArray(opp)) return;
       if (teamFilter !== 'both' && opp.teamSide !== teamFilter) return;
@@ -201,7 +205,7 @@
       markers.push({
         idx,
         minute,
-        fraction: minute / 90,
+        fraction: minute / scaleMax,
         teamSide: opp.teamSide === 'home' ? 'home' : opp.teamSide === 'away' ? 'away' : null,
         hasGoal: opp.hasGoal === true,
         hasShot: opp.hasShot === true,
@@ -209,6 +213,11 @@
       });
     });
     return markers;
+  }
+
+  function timelineScaleMax(opportunities) {
+    const list = Array.isArray(opportunities) ? opportunities : [];
+    return list.some(opp => Number(opp?.minute) > 90) ? 120 : 90;
   }
 
   /**
@@ -304,6 +313,7 @@
     clampMinute,
     phaseWindowIndex,
     computePhaseWindows,
+    timelineScaleMax,
     buildTimelineMarkers,
     groupTirednessByPlayer,
   });
