@@ -44,7 +44,7 @@ function makeStubElement() {
   };
 }
 
-test('viewer.html\'s own script order loads cleanly into one shared context, with no lexical collision', () => {
+function assertViewerLoads(namespace, scheme) {
   const files = extractScriptOrder(path.join(__dirname, 'viewer.html'));
   assert.ok(files.length >= 3, `expected viewer.html to reference several scripts; found: ${JSON.stringify(files)}`);
   // Fail loudly (not just "0 files found") if the extraction regex itself stops
@@ -53,6 +53,13 @@ test('viewer.html\'s own script order loads cleanly into one shared context, wit
   assert.ok(files.includes('viewer.js'), 'viewer.html should reference viewer.js — script-order extraction may be broken');
   assert.ok(files.includes('analytics.js'), 'viewer.html should reference analytics.js — the Analysis tab cannot work without it');
 
+  const extensionApi = {
+    storage: { session: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+    runtime: { getURL: p => `${scheme}://test/${p}`, sendMessage: async () => ({}),
+               getManifest: () => ({ version: '0.8.1' }),
+               onMessage: { addListener() {} }, id: 'test' },
+    tabs: { query: async () => [] },
+  };
   const sandbox = {
     console,
     document: {
@@ -63,18 +70,12 @@ test('viewer.html\'s own script order loads cleanly into one shared context, wit
       createElement() { return makeStubElement(); },
       body: { addEventListener() {} },
     },
-    chrome: {
-      storage: { session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
-                 local: { get(_k, cb) { if (cb) cb({}); }, set() {}, remove() {} } },
-      runtime: { getURL: p => 'chrome-extension://test/' + p, sendMessage: async () => ({}),
-                 onMessage: { addListener() {} }, id: 'test' },
-      tabs: { query: async () => [] },
-    },
-    location: { search: '', href: 'chrome-extension://test/viewer.html' },
+    location: { search: '', href: `${scheme}://test/viewer.html`, protocol: `${scheme}:`, origin: 'null' },
     URLSearchParams,
     URL,
     setTimeout, clearTimeout, setInterval, clearInterval,
   };
+  sandbox[namespace] = extensionApi;
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   const context = vm.createContext(sandbox);
@@ -118,4 +119,13 @@ test('viewer.html\'s own script order loads cleanly into one shared context, wit
     const type = vm.runInContext(`typeof FWAnalytics.${fn}`, context);
     assert.equal(type, 'function', `FWAnalytics.${fn} should be a function`);
   }
-});
+}
+
+for (const [namespace, scheme] of [
+  ['chrome', 'chrome-extension'],
+  ['browser', 'moz-extension'],
+]) {
+  test(`viewer.html's own script order loads cleanly through the ${namespace} namespace`, () => {
+    assertViewerLoads(namespace, scheme);
+  });
+}

@@ -10,6 +10,8 @@ const suppliedFiles = [
   'analytics.js',
   'analytics.test.js',
   'background.js',
+  'browser-compat.test.js',
+  'contracts.js',
   'icons/icon16.png',
   'icons/icon32.png',
   'icons/icon48.png',
@@ -19,6 +21,7 @@ const suppliedFiles = [
   'package.json',
   'parser.js',
   'parser.test.js',
+  'presentation.js',
   'scraper.js',
   'scraper.test.js',
   'smoke.test.js',
@@ -57,9 +60,10 @@ assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'storage']);
 assert.equal(Object.hasOwn(manifest, 'host_permissions'), false);
 assert.equal(Object.hasOwn(manifest, 'content_scripts'), false);
 assert.equal(Object.hasOwn(manifest, 'externally_connectable'), false);
+assert.deepEqual(manifest.background.scripts, ['contracts.js', 'background.js']);
 assert.equal(manifest.background.service_worker, 'background.js');
-assert.equal(manifest.version, '0.8.0');
-assert.equal(manifest.version_name, '0.8.0-local');
+assert.equal(manifest.version, '0.8.1');
+assert.equal(manifest.version_name, '0.8.1-local');
 assert.equal(manifest.minimum_chrome_version, '102');
 assert.equal(
   manifest.content_security_policy.extension_pages,
@@ -85,17 +89,17 @@ const forbiddenRuntimePatterns = [
   [/\bWebSocket\b/, 'WebSocket'],
   [/\bEventSource\b/, 'EventSource'],
   [/\bsendBeacon\b/, 'sendBeacon'],
-  [/\bchrome\.downloads\b/, 'downloads API'],
-  [/\bchrome\.tabs\.captureVisibleTab\b/, 'tab screenshot API'],
-  [/\bchrome\.tabCapture\b/, 'tab capture API'],
-  [/\bchrome\.desktopCapture\b/, 'desktop capture API'],
+  [/\b(?:chrome|browser|extensionApi)\.downloads\b/, 'downloads API'],
+  [/\b(?:chrome|browser|extensionApi)\.tabs\.captureVisibleTab\b/, 'tab screenshot API'],
+  [/\b(?:chrome|browser|extensionApi)\.tabCapture\b/, 'tab capture API'],
+  [/\b(?:chrome|browser|extensionApi)\.desktopCapture\b/, 'desktop capture API'],
   [/\bgetDisplayMedia\b/, 'screen capture API'],
-  [/\bchrome\.cookies\b/, 'cookies API'],
+  [/\b(?:chrome|browser|extensionApi)\.cookies\b/, 'cookies API'],
   [/\bdocument\.cookie\b/, 'document.cookie'],
   [/\blocalStorage\b/, 'localStorage'],
   [/\bsessionStorage\b/, 'sessionStorage'],
   [/\bindexedDB\b/, 'IndexedDB'],
-  [/\bchrome\.storage\.local\b/, 'persistent extension storage'],
+  [/\b(?:chrome|browser|extensionApi)\.storage\.(?:local|sync)\b/, 'persistent extension storage'],
   [/\beval\s*\(/, 'eval'],
   [/\bnew\s+Function\b/, 'Function constructor'],
   [/\bdocument\.write\b/, 'document.write'],
@@ -104,11 +108,15 @@ for (const [pattern, label] of forbiddenRuntimePatterns) {
   assert.equal(pattern.test(runtime), false, `${label} must not appear in runtime code`);
 }
 
-assert.match(background, /validateMessageSender\(sender, chrome\.runtime\.id, flow\.viewerTabId\)/);
+assert.match(background, /globalThis\.browser \?\? globalThis\.chrome/);
+assert.match(background, /extensionApi\.runtime\.getURL\('viewer\.html'\)/);
 assert.match(background, /validateScrapeResult\(frames\[0\]\.result, flow\.targetUrl\)/);
-assert.match(background, /chrome\.storage\.session/);
+assert.match(background, /extensionApi\.storage\.session/);
+assert.match(background, /setAccessLevel\(\{ accessLevel: 'TRUSTED_CONTEXTS' \}\)/);
+assert.match(background, /setAccessLevel\('TRUSTED_CONTEXTS'\)/);
 assert.match(background, /expiresAt: now \+ FLOW_TTL_MS/);
-assert.equal(/chrome\.tabs\.query/.test(background), false, 'global tab scanning is forbidden');
+assert.equal(/(?:chrome|browser|extensionApi)\.tabs\.query/.test(background), false, 'global tab scanning is forbidden');
+assert.equal(/chrome-extension:/.test(contracts), false, 'sender validation must not be Chrome-protocol-specific');
 
 assert.equal(/\.click\s*\(/.test(scraper), false, 'the scraper must never synthesize page clicks');
 assert.equal(/dispatchEvent|\.focus\s*\(|\.submit\s*\(/.test(scraper), false, 'the scraper must not drive page controls');

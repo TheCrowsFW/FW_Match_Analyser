@@ -3,8 +3,8 @@
 /**
  * Shared trust-boundary contracts for the service worker and viewer.
  *
- * This file is deliberately dependency-free and usable from both Chrome and
- * Node's built-in test runner. It validates structure and budgets; it does not
+   * This file is deliberately dependency-free and usable from Chrome, Firefox,
+   * and Node's built-in test runner. It validates structure and budgets; it does not
  * interpret or alter any match-analysis formula.
  */
 (function exposeContracts(root, factory) {
@@ -118,7 +118,7 @@
     });
   }
 
-  function validateMessageSender(sender, runtimeId, expectedViewerTabId) {
+  function validateMessageSender(sender, runtimeId, expectedViewerTabId, packagedViewerUrl) {
     if (!sender || sender.id !== runtimeId || !Number.isSafeInteger(sender.tab?.id)) {
       fail('INVALID_SENDER', 'Request did not originate from this extension viewer.');
     }
@@ -126,11 +126,18 @@
       fail('INVALID_SENDER', 'Request came from a viewer tab not bound to this flow.');
     }
     let senderUrl;
+    let viewerUrl;
     try { senderUrl = new URL(sender.url); } catch {
       fail('INVALID_SENDER', 'Viewer sender URL is invalid.');
     }
-    if (senderUrl.protocol !== 'chrome-extension:' ||
-        senderUrl.hostname !== runtimeId || senderUrl.pathname !== '/viewer.html') {
+    try { viewerUrl = new URL(packagedViewerUrl); } catch {
+      fail('INVALID_SENDER', 'Packaged viewer URL is invalid.');
+    }
+    if (viewerUrl.search || viewerUrl.hash || viewerUrl.username || viewerUrl.password ||
+        senderUrl.hash || senderUrl.username || senderUrl.password ||
+        senderUrl.protocol !== viewerUrl.protocol ||
+        senderUrl.hostname !== viewerUrl.hostname ||
+        senderUrl.port !== viewerUrl.port || senderUrl.pathname !== viewerUrl.pathname) {
       fail('INVALID_SENDER', 'Request did not originate from the packaged viewer page.');
     }
     return true;

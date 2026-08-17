@@ -1,7 +1,21 @@
 'use strict';
 
 // Packaged local code only. Manifest V3's CSP prevents remote or evaluated code.
-importScripts('contracts.js');
+// Chrome starts this file as a service worker, where contracts.js must be imported.
+// Firefox starts the manifest's ordered background scripts in an event-page context,
+// where contracts.js is already present and importScripts is unavailable.
+if (!globalThis.FWAnalyserContracts) {
+  if (typeof importScripts !== 'function') {
+    throw new Error('Packaged analyser contracts failed to load.');
+  }
+  importScripts('contracts.js');
+}
+
+const extensionApi = globalThis.browser ?? globalThis.chrome;
+if (!extensionApi?.runtime || !extensionApi?.storage?.session ||
+    !extensionApi?.tabs || !extensionApi?.scripting || !extensionApi?.action) {
+  throw new Error('Required browser extension APIs are unavailable.');
+}
 
 const {
   CONTRACT_VERSION,
@@ -56,11 +70,35 @@ function clearedReply() {
 
 async function lockSessionStorage() {
   // storage.session is memory-only and, explicitly, trusted-extension-context only.
-  await chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+  const session = extensionApi.storage.session;
+  if (typeof session.setAccessLevel !== 'function') {
+    // Firefox 150 does not expose setAccessLevel. Mozilla documents that its
+    // session area is trusted-extension-context only by default, so accept the
+    // missing mutator only after positively identifying the native Firefox API.
+    // Unknown runtimes still fail closed.
+    if (typeof extensionApi.runtime.getBrowserInfo !== 'function') {
+      throw new Error('Trusted session-storage access cannot be verified.');
+    }
+    const browserInfo = await extensionApi.runtime.getBrowserInfo();
+    if (browserInfo?.name !== 'Firefox') {
+      throw new Error('Trusted session-storage access cannot be verified.');
+    }
+    return;
+  }
+
+  // Chrome documents an object parameter; Firefox documents the string directly.
+  // Both values request the same least-privilege boundary. Nothing proceeds if
+  // neither documented form succeeds.
+  try {
+    await session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+    return;
+  } catch {
+    await session.setAccessLevel('TRUSTED_CONTEXTS');
+  }
 }
 
 async function cleanupSessionFlows(now = Date.now()) {
-  const all = await chrome.storage.session.get(null);
+  const all = await extensionApi.storage.session.get(null);
   const remove = [];
   for (const [key, value] of Object.entries(all)) {
     if (!key.startsWith(FLOW_PREFIX)) continue;
@@ -71,7 +109,7 @@ async function cleanupSessionFlows(now = Date.now()) {
       remove.push(key);
     }
   }
-  if (remove.length) await chrome.storage.session.remove(remove);
+  if (remove.length) await extensionApi.storage.session.remove(remove);
 }
 
 async function prepareSessionStorage() {
@@ -79,14 +117,24 @@ async function prepareSessionStorage() {
   await cleanupSessionFlows();
 }
 
-chrome.runtime.onInstalled.addListener(() => { void prepareSessionStorage(); });
-chrome.runtime.onStartup.addListener(() => { void prepareSessionStorage(); });
-void prepareSessionStorage();
+let sessionStorageReady;
+function refreshSessionStorageReady() {
+  const pending = prepareSessionStorage();
+  // Attach a rejection handler immediately; callers still receive the original
+  // rejected promise and fail closed before touching scrape/session data.
+  pending.catch(() => {});
+  sessionStorageReady = pending;
+  return pending;
+}
+
+extensionApi.runtime.onInstalled.addListener(() => { void refreshSessionStorageReady(); });
+extensionApi.runtime.onStartup.addListener(() => { void refreshSessionStorageReady(); });
+refreshSessionStorageReady();
 
 async function openStateViewer(state) {
-  const url = new URL(chrome.runtime.getURL('viewer.html'));
+  const url = new URL(extensionApi.runtime.getURL('viewer.html'));
   url.searchParams.set('state', state);
-  await chrome.tabs.create({ url: url.href });
+  await extensionApi.tabs.create({ url: url.href });
 }
 
 async function openBoundViewer(targetTab) {
@@ -105,7 +153,7 @@ async function openBoundViewer(targetTab) {
   // storage before any viewer script can send a privileged runtime message.
   let viewerTab;
   try {
-    viewerTab = await chrome.tabs.create({ url: 'about:blank', active: false });
+    viewerTab = await extensionApi.tabs.create({ url: 'about:blank', active: false });
     if (!Number.isSafeInteger(viewerTab.id)) throw new Error('Viewer tab was not created.');
 
     const record = {
@@ -120,32 +168,34 @@ async function openBoundViewer(targetTab) {
       result: null,
     };
     validateFlowRecord(record, now);
-    await chrome.storage.session.set({ [flowKey(flowId)]: record });
+    await extensionApi.storage.session.set({ [flowKey(flowId)]: record });
 
-    const viewerUrl = new URL(chrome.runtime.getURL('viewer.html'));
+    const viewerUrl = new URL(extensionApi.runtime.getURL('viewer.html'));
     viewerUrl.searchParams.set('flow', flowId);
     viewerUrl.searchParams.set('nonce', nonce);
     viewerUrl.searchParams.set('autoscrape', '1');
-    await chrome.tabs.update(viewerTab.id, { url: viewerUrl.href, active: true });
+    await extensionApi.tabs.update(viewerTab.id, { url: viewerUrl.href, active: true });
   } catch (error) {
-    await chrome.storage.session.remove(flowKey(flowId)).catch(() => {});
+    await extensionApi.storage.session.remove(flowKey(flowId)).catch(() => {});
     if (!Number.isSafeInteger(viewerTab?.id)) throw error;
-    const failedUrl = new URL(chrome.runtime.getURL('viewer.html'));
+    const failedUrl = new URL(extensionApi.runtime.getURL('viewer.html'));
     failedUrl.searchParams.set('state', 'internal-error');
-    await chrome.tabs.update(viewerTab.id, { url: failedUrl.href, active: true });
+    await extensionApi.tabs.update(viewerTab.id, { url: failedUrl.href, active: true });
   }
 }
 
-chrome.action.onClicked.addListener(tab => {
-  void openBoundViewer(tab).catch(() => openStateViewer('internal-error'));
+extensionApi.action.onClicked.addListener(tab => {
+  void sessionStorageReady
+    .then(() => openBoundViewer(tab))
+    .catch(() => openStateViewer('internal-error'));
 });
 
 function injectionFailure(error, targetUrl) {
   const message = String(error?.message || error || '');
-  if (/cannot access|permission|extensions gallery|chrome:\/\//i.test(message)) {
+  if (/cannot access|permission|extensions gallery|(?:chrome|about):\/\//i.test(message)) {
     return makeFailureResult(
       'permission-denied',
-      'SCRAPE_FAILURE: Chrome did not grant access to this tab. Return to the match report and click the extension icon again.',
+      'SCRAPE_FAILURE: The browser did not grant access to this tab. Return to the match report and click the extension icon again.',
       targetUrl,
     );
   }
@@ -159,7 +209,7 @@ function injectionFailure(error, targetUrl) {
 async function scrapeFlow(flow) {
   let tab;
   try {
-    tab = await chrome.tabs.get(flow.targetTabId);
+    tab = await extensionApi.tabs.get(flow.targetTabId);
   } catch {
     return makeFailureResult(
       'stale-page',
@@ -178,11 +228,11 @@ async function scrapeFlow(flow) {
   }
 
   try {
-    await chrome.scripting.executeScript({
+    await extensionApi.scripting.executeScript({
       target: { tabId: flow.targetTabId },
       files: ['contracts.js', 'scraper.js'],
     });
-    const frames = await chrome.scripting.executeScript({
+    const frames = await extensionApi.scripting.executeScript({
       target: { tabId: flow.targetTabId },
       func: () => globalThis.FWMatchAnalyserScraper?.scrape(),
     });
@@ -196,7 +246,7 @@ async function scrapeFlow(flow) {
 }
 
 async function readFlow(request, sender) {
-  const stored = await chrome.storage.session.get(flowKey(request.flowId));
+  const stored = await extensionApi.storage.session.get(flowKey(request.flowId));
   const raw = stored[flowKey(request.flowId)];
   if (!raw) throw new ContractError('STALE_DATA', 'No session flow exists.');
 
@@ -204,26 +254,32 @@ async function readFlow(request, sender) {
   try {
     flow = validateFlowRecord(raw, Date.now(), { allowExpired: true });
   } catch (error) {
-    await chrome.storage.session.remove(flowKey(request.flowId));
+    await extensionApi.storage.session.remove(flowKey(request.flowId));
     throw error;
   }
-  validateMessageSender(sender, chrome.runtime.id, flow.viewerTabId);
+  validateMessageSender(
+    sender,
+    extensionApi.runtime.id,
+    flow.viewerTabId,
+    extensionApi.runtime.getURL('viewer.html'),
+  );
   if (request.nonce !== flow.nonce || request.flowId !== flow.flowId) {
     throw new ContractError('FLOW_MISMATCH', 'Flow credentials do not match.');
   }
   if (flow.expiresAt <= Date.now()) {
-    await chrome.storage.session.remove(flowKey(request.flowId));
+    await extensionApi.storage.session.remove(flowKey(request.flowId));
     throw new ContractError('EXPIRED_FLOW', 'Flow expired.');
   }
   return flow;
 }
 
 async function handleMessage(message, sender) {
+  await sessionStorageReady;
   const request = validateMessageRequest(message);
   const flow = await readFlow(request, sender);
 
   if (request.type === 'FLOW_CLEAR') {
-    await chrome.storage.session.remove(flowKey(flow.flowId));
+    await extensionApi.storage.session.remove(flowKey(flow.flowId));
     return clearedReply();
   }
   if (request.type === 'FLOW_GET') {
@@ -234,11 +290,11 @@ async function handleMessage(message, sender) {
   const result = await scrapeFlow(flow);
   const updated = { ...flow, result };
   validateFlowRecord(updated);
-  await chrome.storage.session.set({ [flowKey(flow.flowId)]: updated });
+  await extensionApi.storage.session.set({ [flowKey(flow.flowId)]: updated });
   return resultReply(result);
 }
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+extensionApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
   void handleMessage(message, sender)
     .then(sendResponse)
     .catch(error => sendResponse(errorReply(error)));
@@ -247,13 +303,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // Closing a viewer clears its report automatically, in addition to the browser-
 // session boundary and 30-minute TTL.
-chrome.tabs.onRemoved.addListener(tabId => {
+extensionApi.tabs.onRemoved.addListener(tabId => {
   void (async () => {
-    const all = await chrome.storage.session.get(null);
+    await sessionStorageReady;
+    const all = await extensionApi.storage.session.get(null);
     const remove = [];
     for (const [key, value] of Object.entries(all)) {
       if (key.startsWith(FLOW_PREFIX) && value?.viewerTabId === tabId) remove.push(key);
     }
-    if (remove.length) await chrome.storage.session.remove(remove);
-  })();
+    if (remove.length) await extensionApi.storage.session.remove(remove);
+  })().catch(() => {});
 });

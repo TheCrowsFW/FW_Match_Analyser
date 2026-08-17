@@ -20,20 +20,21 @@ function stubElement() {
   };
 }
 
-function loadViewer() {
+function loadViewer(namespace = 'chrome') {
   const elements = new Map();
   const element = id => {
     if (!elements.has(id)) elements.set(id, stubElement());
     return elements.get(id);
   };
-  const chrome = {
+  const scheme = namespace === 'browser' ? 'moz-extension' : 'chrome-extension';
+  const extensionApi = {
     storage: {
       session: { get: async () => ({}), set: async () => {}, remove: async () => {} },
     },
     runtime: {
       id: 'test-extension',
-      getURL: file => `chrome-extension://test-extension/${file}`,
-      getManifest: () => ({ version: '0.8.0' }),
+      getURL: file => `${scheme}://test-extension/${file}`,
+      getManifest: () => ({ version: '0.8.1' }),
       sendMessage: async () => ({}),
       onMessage: { addListener() {} },
     },
@@ -42,7 +43,6 @@ function loadViewer() {
   const body = stubElement();
   const sandbox = {
     console,
-    chrome,
     navigator: {},
     document: {
       body,
@@ -54,13 +54,14 @@ function loadViewer() {
       execCommand() { return true; },
     },
     location: {
-      search: '', href: 'chrome-extension://test-extension/viewer.html',
-      protocol: 'chrome-extension:', origin: 'chrome-extension://test-extension',
+      search: '', href: `${scheme}://test-extension/viewer.html`,
+      protocol: `${scheme}:`, origin: 'null',
     },
     URL,
     URLSearchParams,
     setTimeout, clearTimeout, setInterval, clearInterval,
   };
+  sandbox[namespace] = extensionApi;
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   const context = vm.createContext(sandbox);
@@ -100,13 +101,20 @@ test('compact diagnostics include exact nearby context but exclude unrelated ful
     },
   };
   const report = vm.runInContext('buildDiagnosticReport(__scrape, __match)', context);
-  assert.match(report, /extensionVersion: 0\.8\.0/);
+  assert.match(report, /extensionVersion: 0\.8\.1/);
   assert.match(report, /New FinalWhistle wording/);
   assert.match(report, /Known action/);
   assert.match(report, /"unrecognized": true/);
   assert.match(report, /"phaseType": "PB"/);
   assert.doesNotMatch(report, /UNRELATED OPENING/);
   assert.doesNotMatch(report, /UNRELATED ENDING/);
+});
+
+test('viewer runtime boundary works with Firefox browser namespace and moz-extension URL', () => {
+  const context = loadViewer('browser');
+  assert.equal(vm.runInContext('_hasRuntime', context), true);
+  assert.equal(vm.runInContext("extensionApi.runtime.getURL('viewer.html')", context),
+    'moz-extension://test-extension/viewer.html');
 });
 
 test('viewer wording normalizes narrow misses and exposes offside', () => {

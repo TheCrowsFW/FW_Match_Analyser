@@ -18,6 +18,7 @@ const {
   buildTimelineMarkers,
   groupTirednessByPlayer,
 } = FWAnalyserPresentation;
+const extensionApi = globalThis.browser ?? globalThis.chrome;
 
 function safeDict() { return Object.create(null); }
 
@@ -1662,7 +1663,7 @@ function narrativeContexts(narrative, unknownLines, radius = 3) {
 
 function buildDiagnosticReport(scrape = _currentScrape, match = _match) {
   const validation = match?.validation || {};
-  const manifestVersion = chrome.runtime?.getManifest?.().version || 'unknown';
+  const manifestVersion = extensionApi?.runtime?.getManifest?.().version || 'unknown';
   const scrapedDate = new Date(scrape?.scrapedAt);
   const scrapedAt = Number.isNaN(scrapedDate.getTime())
     ? String(scrape?.scrapedAt || 'unknown') : scrapedDate.toISOString();
@@ -2290,7 +2291,7 @@ document.addEventListener('keydown', e => {
 const _launchParams = new URLSearchParams(location.search);
 const _flowId = _launchParams.get('flow');
 const _flowNonce = _launchParams.get('nonce');
-const _hasRuntime = typeof chrome !== 'undefined' && !!chrome.runtime?.sendMessage;
+const _hasRuntime = !!extensionApi?.runtime?.sendMessage;
 const _isLocalFixture = location.protocol === 'file:' ||
   (location.origin === 'http://127.0.0.1:8765' && _launchParams.get('fixture') === '1');
 
@@ -2859,7 +2860,7 @@ async function createExportJpeg(scope) {
     const image = new Image();
     image.src = svgUrl;
     try { await image.decode(); }
-    catch { throw new Error('EXPORT_RASTER_FAILED: Chrome could not decode the local SVG presentation.'); }
+    catch { throw new Error('EXPORT_RASTER_FAILED: The browser could not decode the local SVG presentation.'); }
     if (image.naturalWidth !== width || image.naturalHeight !== height) {
       throw new Error('EXPORT_RASTER_FAILED: The local presentation has unexpected dimensions.');
     }
@@ -2873,7 +2874,7 @@ async function createExportJpeg(scope) {
     context.drawImage(image, 0, 0, width, height);
     const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.92));
     if (!blob || blob.type !== 'image/jpeg' || blob.size < 1_000 || blob.size > EXPORT_MAX_BYTES) {
-      throw new Error('EXPORT_ENCODING_FAILED: Chrome did not create a bounded JPG.');
+      throw new Error('EXPORT_ENCODING_FAILED: The browser did not create a bounded JPG.');
     }
     return { blob, filename, svg };
   } finally {
@@ -2950,7 +2951,7 @@ async function sendFlow(type) {
   if (!_hasRuntime || !_flowId || !_flowNonce) {
     throw new Error('NO_FLOW: Open a FinalWhistle match report and click the extension toolbar icon.');
   }
-  const raw = await chrome.runtime.sendMessage({
+  const raw = await extensionApi.runtime.sendMessage({
     version: CONTRACT_VERSION,
     type,
     flowId: _flowId,
@@ -3022,7 +3023,7 @@ $('btn-guide').addEventListener('click', () => {
 });
 
 // Local rendering fixture hook. It is available only over file:// or the exact
-// loopback fixture origin and never in the chrome-extension:// production context.
+// loopback fixture origin and never in a packaged extension production context.
 if (_isLocalFixture) {
   globalThis.FWMatchAnalyserTest = Object.freeze({
     render,

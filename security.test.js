@@ -67,18 +67,38 @@ test('runtime requests reject missing, extra, or malformed fields', () => {
 });
 
 test('runtime senders must be the exact bound packaged viewer tab', () => {
-  const sender = {
-    id: RUNTIME_ID,
-    tab: { id: 42 },
-    url: `chrome-extension://${RUNTIME_ID}/viewer.html?flow=${FLOW_ID}`,
-  };
-  assert.equal(validateMessageSender(sender, RUNTIME_ID, 42), true);
-  assert.throws(() => validateMessageSender({ ...sender, id: 'other' }, RUNTIME_ID, 42), ContractError);
-  assert.throws(() => validateMessageSender({ ...sender, tab: { id: 43 } }, RUNTIME_ID, 42), ContractError);
-  assert.throws(
-    () => validateMessageSender({ ...sender, url: `chrome-extension://${RUNTIME_ID}/other.html` }, RUNTIME_ID, 42),
-    ContractError,
-  );
+  for (const packagedViewerUrl of [
+    `chrome-extension://${RUNTIME_ID}/viewer.html`,
+    'moz-extension://9f470a1b-3c62-4e8d-973d-d195eeaba001/viewer.html',
+  ]) {
+    const packaged = new URL(packagedViewerUrl);
+    const viewerOrigin = `${packaged.protocol}//${packaged.host}`;
+    const sender = {
+      id: RUNTIME_ID,
+      tab: { id: 42 },
+      url: `${packagedViewerUrl}?flow=${FLOW_ID}&nonce=${NONCE}`,
+    };
+    assert.equal(validateMessageSender(sender, RUNTIME_ID, 42, packagedViewerUrl), true);
+    assert.throws(
+      () => validateMessageSender({ ...sender, id: 'other' }, RUNTIME_ID, 42, packagedViewerUrl),
+      ContractError,
+    );
+    assert.throws(
+      () => validateMessageSender({ ...sender, tab: { id: 43 } }, RUNTIME_ID, 42, packagedViewerUrl),
+      ContractError,
+    );
+    for (const hostileUrl of [
+      `${viewerOrigin}/other.html`,
+      `${viewerOrigin}/viewer.html.evil`,
+      `${viewerOrigin}.evil/viewer.html`,
+      `${packagedViewerUrl}#forged`,
+    ]) {
+      assert.throws(
+        () => validateMessageSender({ ...sender, url: hostileUrl }, RUNTIME_ID, 42, packagedViewerUrl),
+        ContractError,
+      );
+    }
+  }
 });
 
 test('scrape result validates and preserves prototype-key statistic labels safely', () => {
@@ -184,8 +204,10 @@ test('manifest is least-privilege and declares the hardened local display versio
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
   assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'storage']);
   assert.equal(Object.hasOwn(manifest, 'host_permissions'), false);
-  assert.equal(manifest.version, '0.8.0');
-  assert.equal(manifest.version_name, '0.8.0-local');
+  assert.deepEqual(manifest.background.scripts, ['contracts.js', 'background.js']);
+  assert.equal(manifest.background.service_worker, 'background.js');
+  assert.equal(manifest.version, '0.8.1');
+  assert.equal(manifest.version_name, '0.8.1-local');
   assert.match(manifest.content_security_policy.extension_pages, /script-src 'self'/);
   assert.match(manifest.content_security_policy.extension_pages, /object-src 'none'/);
   assert.match(manifest.content_security_policy.extension_pages, /img-src 'self' blob:/);
